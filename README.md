@@ -1,6 +1,6 @@
 # agent-api
 
-本机测试网关。管理员通过 CLI 登记渠道、签发和吊销租约。Agent 用临时 Key 查询模型和调用 OpenAI 兼容聊天接口。额度为正整数，当前只记录上限，尚未扣费或熔断。
+本机测试网关。管理员通过 CLI 登记渠道、签发和吊销租约。Agent 用临时 Key 查询模型和调用 OpenAI 兼容聊天接口。按上游已报告的 token 用量限制 Key、渠道及全局调用。
 
 ## 快速开始
 
@@ -29,7 +29,25 @@ kill "$server"
 unset AGENT_API_KEY AGENT_API_ADMIN
 ```
 
-只向 Agent 提供 AGENT_API_KEY。签发响应只返回一次明文 Key 和到期时间 expires_at_ms，服务只存摘要。吊销时管理员需同时提供目标 Key。TTL 采用 Go 时长格式，最短 1s。重启时指定同一数据库路径，重新设置管理员令牌。请在仅当前用户可读写的目录保存数据库。
+只向 Agent 提供 AGENT_API_KEY。请在仅当前用户可读写的目录保存数据库。管理员令牌应使用随机值并安全保存。重启时用同一数据库和同一管理员令牌才能解密已有 Key。更换管理员令牌或升级只有摘要的旧库后，原 Key 仍可鉴权和吊销，列表会显示 `key_available: false`，无法回显。
+
+## 管理命令
+
+```bash
+./agent-api import --name local --type ollama --base-url http://127.0.0.1:11434 --models beta --quota 50000
+./agent-api channel probe --name local
+./agent-api channel disable --name local
+./agent-api channel enable --name local
+./agent-api quota --global 100000
+./agent-api create --name demo --purpose review --quota 5000 --ttl 24h
+./agent-api list
+./agent-api delete --name demo
+./agent-api list --all
+```
+
+- 无参数 `create` 从 stdin 依次询问名称、用途、额度和有效时长，提示写 stderr。有效时长用 Go 时长格式，整秒，默认 24h，范围 1s 到 720h。省略 `--models` 时快照当前启用渠道模型的并集，无模型时拒绝。返回 `api_url`（含 /v1）、`key`、`id`、Unix 秒 `issued_at` 与 `expires_at`。
+- `list` 仅列有效且 Key 额度未耗尽的租约，含可恢复的明文 Key，请勿记录输出。`--all` 包含失效记录并隐藏失效 Key。`delete` 默认使用 AGENT_API_KEY，也可按 `--id` 或 `--name` 吊销，同名冲突返回 409，改用 ID。吊销清除密文，保留审计。
+- `import` 要求地址，凭据使用 `--api-key-env`。拒绝监听地址、自签 Key 及管理员令牌。测活发送 GET /v1/models，仅检查 HTTP 2xx，不调用推理。渠道与全局额度省略时不限，设为 0 时禁止调用。
 
 ## 配置转发
 
@@ -43,7 +61,7 @@ unset AGENT_API_KEY AGENT_API_ADMIN
 
 - `openai`（默认）、`ollama`、`llama_server` 使用 OpenAI 兼容接口，`anthropic` 使用 Messages。地址可带路径前缀和末尾的 `/v1`，不得带用户信息、查询或片段。不跟随重定向。
 - 无地址的旧渠道仍可列出模型，但不会转发。可用新名称登记同一模型。多个启用渠道提供同名模型时，只考虑有地址的渠道，按渠道名 SQLite BINARY 升序选首个，失败不自动重试或改投。
-- POST `/v1/chat/completions` 使用租约 Bearer。未授权或没有可用渠道返回 403。上游失败返回 502，流开始后失败发送脱敏错误事件并结束。请求、单个 SSE 事件和普通响应分别最多 32 MiB，上游等待响应头最多 1 分钟，总时限 5 分钟。
+- POST `/v1/chat/completions` 使用租约 Bearer。未授权或没有可用渠道返回 403。上游 4xx/5xx 保留状态码，仅返回标准错误文本，网关连接、重定向或协议故障返回 502，流开始后失败发送脱敏错误事件并结束。请求、单个 SSE 事件和普通响应分别最多 32 MiB，上游等待响应头最多 1 分钟，总时限 5 分钟。
 - 支持普通响应和 `stream: true`。Anthropic 转换支持文本、系统提示、多轮工具调用及结果，未指定输出上限时默认 4096 tokens。不支持图片和音频转换。
 
 在吊销前，可用已签发的 Key 调用本机模型。
@@ -57,8 +75,16 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 ## 接口与 Web
 
 - GET `/healthz` 公开返回运行状态。GET `/v1/models` 只接受租约 Bearer，返回启用渠道和白名单的交集，去重排序。无效、到期或已吊销返回 401。
-- 管理员 Bearer 限用于 GET/POST `/admin/channels`、POST `/admin/leases` 和 POST `/admin/leases/revoke`。渠道字段为 name、models 和可选 disabled、type、base_url、api_key（仅写，需同时提供地址）。响应以 has_api_key 标记是否已配置。租约字段为 issue、models、limit、ttl。models 是字符串数组。吊销请求仅含 key。
-- SQLite 启动时事务建表。channels 和 leases 保存配置与授权，usage_logs 和 settings 预留账本和全局上限。
+- 以下管理接口仅接受管理员 Bearer。GET/POST `/admin/channels` 支持 name、models 和可选 disabled、type、base_url、quota、api_key（仅写）。POST `/admin/channels/{enable|disable|probe}` 接收 name。POST `/admin/settings` 接收 global_limit。
+- POST `/admin/leases` 接收 name、purpose、quota 及可选 models、ttl，兼容 issue、models、limit、ttl。GET `/admin/leases?all=true` 查历史。POST `/admin/leases/revoke` 接收 key、id、name 之一。
+- GET `/admin/usage?group=day` 按 UTC 日统计，group 可换为 key、model 或 logs（逐次记录），附加 `&key_id=ID` 过滤。各组含 calls、input_tokens、output_tokens、cache_read_tokens、cache_write_tokens 和 total_tokens。OpenAI prompt 中已包含的缓存读取只计一次。仅有总量时保留总量，不推算拆分。
+
+## 额度与恢复
+
+启动时事务升级 SQLite 至 v2，升级前停服并备份，降级须恢复备份。用量为数据库内累计值。准入时原子检查授权和额度，任一受限范围有在途请求或累计已达上限即返回 429，不发往上游、不新增账本行。上游返回 429 则记录 upstream_429，扣减 0。单次调用的实际用量要到上游响应后才知道，最后一笔可能越过剩余额度，后续请求会被拦截。
+
+流式按累计快照结算，断流只计已收到的用量。使用支持 usage 的上游，OpenAI 流式请显式传 `"stream_options":{"include_usage":true}`。未报告用量的成功请求记 no_usage，无法据此扣减。崩溃或结算失败留下的 pending 会持续阻止相关范围准入。通过 logs 查行 ID，停掉所有共用该库的服务并备份，对账确认实际用量后，在 SQLite 事务内按 ID 和 status='pending' 条件更新 usage_logs 的四项计数、units（合计）和 status（reconciled），确认仅一行变更再提交。不要直接删除记录。
+
 - Node 24 下执行 `cd web && npm ci && npm run build`，从仓库根目录启动 Go，打开 http://127.0.0.1:8080/ 。可用 `--web` 指定可信构建目录。总览仅输入临时 Key。开发时在 web 目录运行 `npm run dev`，代理指向默认 Go 地址。
 
 ## 验证

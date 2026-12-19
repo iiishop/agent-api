@@ -101,13 +101,35 @@ func migrate(db *sql.DB) error {
  PRAGMA user_version=1;`); err != nil {
 			return err
 		}
-	} else if version != 1 {
+	}
+	if version <= 1 && version >= 0 {
+		_, err = tx.Exec(`ALTER TABLE channels ADD COLUMN quota INTEGER CHECK(quota>=0);
+ ALTER TABLE leases ADD COLUMN id TEXT;
+ ALTER TABLE leases ADD COLUMN purpose TEXT NOT NULL DEFAULT '';
+ ALTER TABLE leases ADD COLUMN sealed BLOB;
+ UPDATE leases SET id=lower(hex(randomblob(16)));
+ CREATE UNIQUE INDEX leases_id ON leases(id);
+ ALTER TABLE usage_logs ADD COLUMN status TEXT NOT NULL DEFAULT 'legacy';
+ ALTER TABLE usage_logs ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0;
+ ALTER TABLE usage_logs ADD COLUMN input_tokens INTEGER NOT NULL DEFAULT 0;
+ ALTER TABLE usage_logs ADD COLUMN output_tokens INTEGER NOT NULL DEFAULT 0;
+ ALTER TABLE usage_logs ADD COLUMN cache_read_tokens INTEGER NOT NULL DEFAULT 0;
+ ALTER TABLE usage_logs ADD COLUMN cache_write_tokens INTEGER NOT NULL DEFAULT 0;
+ CREATE INDEX usage_key ON usage_logs(lease_hash);
+ CREATE INDEX usage_channel ON usage_logs(channel);
+ CREATE INDEX usage_pending ON usage_logs(status) WHERE status='pending';
+ PRAGMA user_version=2;`)
+		if err != nil {
+			return err
+		}
+	} else if version != 2 {
 		return errors.New("unknown database version")
 	}
 	return tx.Commit()
 }
 
 type channel struct {
+	Quota    *int64   `json:"quota,omitempty"`
 	Kind     string   `json:"type"`
 	BaseURL  string   `json:"base_url"`
 	Name     string   `json:"name"`
@@ -115,10 +137,13 @@ type channel struct {
 	Disabled bool     `json:"disabled"`
 }
 type lease struct {
-	Issue  string   `json:"issue"`
-	Models []string `json:"models"`
-	Limit  int64    `json:"limit"`
-	TTL    string   `json:"ttl"`
+	Name    string   `json:"name"`
+	Purpose string   `json:"purpose"`
+	Quota   int64    `json:"quota"`
+	Issue   string   `json:"issue"`
+	Models  []string `json:"models"`
+	Limit   int64    `json:"limit"`
+	TTL     string   `json:"ttl"`
 }
 
 func valid(s string) bool { return s != "" && strings.TrimSpace(s) == s && len(s) <= 256 }
@@ -161,7 +186,7 @@ func (c *channelInput) validate() bool {
 	default:
 		return false
 	}
-	if !valid(c.Name) || !validModels(c.Models) {
+	if (c.Quota != nil && *c.Quota < 0) || !valid(c.Name) || !validModels(c.Models) {
 		return false
 	}
 	if c.BaseURL == "" {
@@ -183,11 +208,13 @@ func (c *channelInput) validate() bool {
 	return true
 }
 
-type upstream struct{ kind, base, key string }
+type upstream struct{ kind, base, key, name string }
 
 // A single snapshot distinguishes an invalid credential (no rows) from
 // a valid lease without matches (one NULL row). Only load a key for chat.
-func allowed(db *sql.DB, key string, now time.Time, target string) ([]model, upstream, error) {
+func allowed(db interface {
+	Query(string, ...any) (*sql.Rows, error)
+}, key string, now time.Time, target string) ([]model, upstream, error) {
 	var dest upstream
 	rows, err := db.Query(`WITH candidates AS (
  SELECT c.name,c.type,c.base_url,m.value AS model,
@@ -197,8 +224,8 @@ func allowed(db *sql.DB, key string, now time.Time, target string) ([]model, ups
  )
  SELECT DISTINCT c.model,c.type,c.base_url,c.secret,c.name FROM leases l
  LEFT JOIN candidates c ON c.model IN (SELECT value FROM json_each(l.models))
- WHERE l.key_hash=? AND l.status='active' AND l.expires_at>?
- ORDER BY c.model,c.name`, target, target, target, digest(key), now.UnixMilli())
+ WHERE l.key_hash=? AND l.status='active' AND l.issued_at<=? AND l.expires_at>?
+ ORDER BY c.model,c.name`, target, target, target, digest(key), now.UnixMilli(), now.UnixMilli())
 	if err != nil {
 		return nil, dest, err
 	}
@@ -215,7 +242,7 @@ func allowed(db *sql.DB, key string, now time.Time, target string) ([]model, ups
 			continue
 		}
 		if target != "" {
-			dest = upstream{kind.String, base.String, secret.String}
+			dest = upstream{kind.String, base.String, secret.String, name.String}
 			break
 		}
 		if len(list) == 0 || list[len(list)-1].ID != id.String {

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"crypto/rand"
 	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
@@ -49,21 +48,24 @@ func routes(db *sql.DB, admin, dist string, now func() time.Time) http.Handler {
 			fail(w, 400)
 			return
 		}
-		list, dest, err := allowed(db, key, now(), chat.model)
+		if r.Method == "POST" {
+			var a attempt
+			d, code := a.reserve(db, key, chat.model, now)
+			if code != 0 {
+				fail(w, code)
+				return
+			}
+			defer a.finish(db, r, time.Now())
+			chat.forward(w, r, d, &a)
+			return
+		}
+		list, _, err := allowed(db, key, now(), "")
 		if err == sql.ErrNoRows {
 			fail(w, 401)
 			return
 		}
 		if err != nil {
 			fail(w, 500)
-			return
-		}
-		if r.Method == "POST" {
-			if dest.base == "" {
-				fail(w, 403)
-				return
-			}
-			chat.forward(w, r, dest)
 			return
 		}
 		reply(w, 200, struct {
@@ -83,12 +85,23 @@ func routes(db *sql.DB, admin, dist string, now func() time.Time) http.Handler {
 	}))
 	manage.HandleFunc("POST /admin/channels", func(w http.ResponseWriter, r *http.Request) {
 		var c channelInput
-		if !decode(w, r, &c) || !c.validate() || c.APIKey == admin || strings.HasPrefix(c.APIKey, "lease_") {
+		if !decode(w, r, &c) || !c.validate() || selfURL(r, c.BaseURL) || c.APIKey == admin || strings.HasPrefix(c.APIKey, "lease_") {
 			fail(w, 400)
 			return
 		}
+		if c.APIKey != "" {
+			var issued bool
+			if db.QueryRow("SELECT EXISTS(SELECT 1 FROM leases WHERE key_hash=?)", digest(c.APIKey)).Scan(&issued) != nil {
+				fail(w, 500)
+				return
+			}
+			if issued {
+				fail(w, 400)
+				return
+			}
+		}
 		ids, _ := json.Marshal(c.Models)
-		_, err := db.Exec("INSERT INTO channels(name,models,disabled,type,base_url,api_key) VALUES(?,?,?,?,?,?)", c.Name, string(ids), c.Disabled, c.Kind, c.BaseURL, c.APIKey)
+		_, err := db.Exec("INSERT INTO channels(name,models,disabled,type,base_url,api_key,quota) VALUES(?,?,?,?,?,?,?)", c.Name, string(ids), c.Disabled, c.Kind, c.BaseURL, c.APIKey, c.Quota)
 		if duplicate(err) {
 			fail(w, 409)
 			return
@@ -100,7 +113,7 @@ func routes(db *sql.DB, admin, dist string, now func() time.Time) http.Handler {
 		reply(w, 201, channelInfo{c.channel, c.APIKey != ""})
 	})
 	manage.HandleFunc("GET /admin/channels", func(w http.ResponseWriter, r *http.Request) {
-		rows, err := db.Query("SELECT name,models,disabled,type,base_url,api_key<>'' FROM channels ORDER BY name")
+		rows, err := db.Query("SELECT name,models,disabled,type,base_url,api_key<>'',quota FROM channels ORDER BY name")
 		if err != nil {
 			fail(w, 500)
 			return
@@ -110,7 +123,7 @@ func routes(db *sql.DB, admin, dist string, now func() time.Time) http.Handler {
 		for rows.Next() {
 			var c channelInfo
 			var raw []byte
-			if rows.Scan(&c.Name, &raw, &c.Disabled, &c.Kind, &c.BaseURL, &c.HasAPIKey) != nil || json.Unmarshal(raw, &c.Models) != nil {
+			if rows.Scan(&c.Name, &raw, &c.Disabled, &c.Kind, &c.BaseURL, &c.HasAPIKey, &c.Quota) != nil || json.Unmarshal(raw, &c.Models) != nil {
 				fail(w, 500)
 				return
 			}
@@ -122,53 +135,9 @@ func routes(db *sql.DB, admin, dist string, now func() time.Time) http.Handler {
 		}
 		reply(w, 200, list)
 	})
-	manage.HandleFunc("POST /admin/leases", func(w http.ResponseWriter, r *http.Request) {
-		var l lease
-		if !decode(w, r, &l) || !valid(l.Issue) || !validModels(l.Models) || l.Limit <= 0 {
-			fail(w, 400)
-			return
-		}
-		ttl, err := time.ParseDuration(l.TTL)
-		if err != nil || ttl < time.Second {
-			fail(w, 400)
-			return
-		}
-		key := "lease_" + rand.Text()
-		ids, _ := json.Marshal(l.Models)
-		start := now()
-		end := start.Add(ttl).UnixMilli()
-		_, err = db.Exec(`INSERT INTO leases(key_hash,issue,models,quota,issued_at,expires_at,status)
- VALUES(?,?,?,?,?,?,'active')`, digest(key), l.Issue, string(ids), l.Limit, start.UnixMilli(), end)
-		if err != nil {
-			fail(w, 500)
-			return
-		}
-		reply(w, 201, map[string]any{"key": key, "expires_at_ms": end})
-	})
-	manage.HandleFunc("POST /admin/leases/revoke", func(w http.ResponseWriter, r *http.Request) {
-		var in struct {
-			Key string `json:"key"`
-		}
-		if !decode(w, r, &in) || in.Key == "" {
-			fail(w, 400)
-			return
-		}
-		res, err := db.Exec("UPDATE leases SET status='revoked' WHERE key_hash=?", digest(in.Key))
-		if err != nil {
-			fail(w, 500)
-			return
-		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			fail(w, 500)
-			return
-		}
-		if n == 0 {
-			fail(w, 404)
-			return
-		}
-		reply(w, 200, map[string]string{"status": "revoked"})
-	})
+	leaseRoutes(manage, db, admin, now)
+	channelActions(manage, db)
+	manage.HandleFunc("GET /admin/usage", func(w http.ResponseWriter, r *http.Request) { usageReport(db, w, r) })
 	if dist != "" {
 		static := func(w http.ResponseWriter, r *http.Request) {
 			path := strings.TrimPrefix(r.URL.Path, "/")

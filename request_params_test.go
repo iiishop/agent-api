@@ -136,10 +136,19 @@ func TestRequestParameterErrors(t *testing.T) {
 			if calls.Load() != 0 {
 				t.Fatal("invalid parameters reached upstream")
 			}
-			got := invoke(t, h, chatPath, key, body+`,"stream":true}`, 502)
-			if calls.Load() != 1 || strings.TrimSpace(got) != `{"error":"Bad Gateway"}` {
+			got := invoke(t, h, chatPath, key, body+`,"stream":true}`, 429)
+			if calls.Load() != 1 || strings.TrimSpace(got) != `{"error":"Too Many Requests"}` {
 				t.Error("expected one upstream call and a sanitized error")
 			}
+			logs := invoke(t, h, "/admin/usage?group=logs", "admin", "", 200)
+			if strings.Count(logs, `"status":"upstream_429"`) != 1 || !strings.Contains(logs, `"total_tokens":0`) || strings.Contains(logs, key) {
+				t.Fatal("upstream rejection ledger")
+			}
+			invoke(t, h, "/admin/settings", "admin", `{"global_limit":0}`, 200)
+			if got := invoke(t, h, chatPath, key, body+"}", 429); strings.TrimSpace(got) != `{"error":"Too Many Requests"}` || calls.Load() != 1 || invoke(t, h, "/admin/usage?group=logs", "admin", "", 200) != logs {
+				t.Fatal("local rejection reached upstream or changed ledger")
+			}
+			t.Logf("upstream 429 calls=%d, local 429 delta=0", calls.Load())
 		})
 	}
 }

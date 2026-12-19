@@ -3,10 +3,14 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -59,13 +63,28 @@ func (c *chatRequest) read(w http.ResponseWriter, r *http.Request) bool {
 	return valid(c.model)
 }
 
+// Recheck the actual peer before any headers are written, even if DNS
+// changed after import. Server request contexts carry LocalAddrContextKey.
+func dialUpstream(ctx context.Context, network, address string) (net.Conn, error) {
+	conn, err := (&net.Dialer{}).DialContext(ctx, network, address)
+	if err != nil {
+		return nil, err
+	}
+	local, ok := ctx.Value(http.LocalAddrContextKey).(*net.TCPAddr)
+	if ok && conn.RemoteAddr().String() == local.String() {
+		conn.Close()
+		return nil, errors.New("self upstream")
+	}
+	return conn, nil
+}
+
 var upstreamClient = &http.Client{
 	Timeout:       5 * time.Minute,
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	Transport:     &http.Transport{ResponseHeaderTimeout: time.Minute, IdleConnTimeout: time.Minute},
+	Transport:     &http.Transport{DialContext: dialUpstream, ResponseHeaderTimeout: time.Minute, IdleConnTimeout: time.Minute},
 }
 
-func (c chatRequest) forward(w http.ResponseWriter, r *http.Request, d upstream) {
+func (c chatRequest) forward(w http.ResponseWriter, r *http.Request, d upstream, a *attempt) {
 	base := d.base
 	if !strings.HasSuffix(base, "/v1") {
 		base += "/v1"
@@ -76,6 +95,7 @@ func (c chatRequest) forward(w http.ResponseWriter, r *http.Request, d upstream)
 		endpoint = base + "/messages"
 		body, err := messagesRequest(c.body)
 		if err != nil {
+			a.status = "invalid_request"
 			fail(w, 400)
 			return
 		}
@@ -90,26 +110,28 @@ func (c chatRequest) forward(w http.ResponseWriter, r *http.Request, d upstream)
 	if c.stream {
 		req.Header.Set("Accept", "text/event-stream")
 	}
-	if anthropic {
-		req.Header.Set("Anthropic-Version", "2023-06-01")
-		if d.key != "" {
-			req.Header.Set("X-Api-Key", d.key)
-		}
-	} else if d.key != "" {
-		req.Header.Set("Authorization", "Bearer "+d.key)
+	if selfURL(r, d.base) {
+		fail(w, 502)
+		return
 	}
+	d.authorize(req)
 	resp, err := upstreamClient.Do(req)
 	if err != nil {
 		fail(w, 502)
 		return
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 400 && resp.StatusCode <= 599 {
+		a.status = "upstream_" + strconv.Itoa(resp.StatusCode)
+		fail(w, resp.StatusCode)
+		return
+	}
 	if resp.StatusCode/100 != 2 {
 		fail(w, 502)
 		return
 	}
 	if c.stream {
-		c.relay(w, resp.Body, d)
+		c.relay(w, resp.Body, d, a)
 		return
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxPayload+1))
@@ -117,6 +139,7 @@ func (c chatRequest) forward(w http.ResponseWriter, r *http.Request, d upstream)
 		fail(w, 502)
 		return
 	}
+	a.observe(data)
 	if anthropic {
 		data, err = completion(data, c.model)
 		if err != nil || !safeJSON(data, d.key) {
@@ -129,7 +152,11 @@ func (c chatRequest) forward(w http.ResponseWriter, r *http.Request, d upstream)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	w.Write(data)
+	if _, err := w.Write(data); err == nil {
+		a.status = "ok"
+	} else {
+		a.status = "disconnected"
+	}
 }
 
 // A successful HTTP status can still carry an upstream error or echo
@@ -161,7 +188,7 @@ func safeJSON(data []byte, key string) bool {
 	return true
 }
 
-func (c chatRequest) relay(w http.ResponseWriter, body io.Reader, d upstream) {
+func (c chatRequest) relay(w http.ResponseWriter, body io.Reader, d upstream, a *attempt) {
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 4096), maxPayload)
 	var event []string
@@ -193,19 +220,24 @@ func (c chatRequest) relay(w http.ResponseWriter, body io.Reader, d upstream) {
 		event = nil
 		size = 0
 		if d.kind != "anthropic" && data == "[DONE]" {
-			send(data)
+			if send(data) {
+				a.status = "ok"
+			}
 			return
 		}
 		if !safeJSON([]byte(data), d.key) {
 			break
 		}
+		a.observe([]byte(data))
 		if d.kind == "anthropic" {
 			chunk, done, err := state.convert([]byte(data))
 			if err != nil {
 				break
 			}
 			if done {
-				send("[DONE]")
+				if send("[DONE]") {
+					a.status = "ok"
+				}
 				return
 			}
 			if chunk == nil {
@@ -231,4 +263,15 @@ func (c chatRequest) relay(w http.ResponseWriter, body io.Reader, d upstream) {
 		return
 	}
 	send(`{"error":{"message":"Bad Gateway","type":"upstream_error"}}`)
+}
+
+func (d upstream) authorize(req *http.Request) {
+	if d.kind == "anthropic" {
+		req.Header.Set("Anthropic-Version", "2023-06-01")
+		if d.key != "" {
+			req.Header.Set("X-Api-Key", d.key)
+		}
+	} else if d.key != "" {
+		req.Header.Set("Authorization", "Bearer "+d.key)
+	}
 }
