@@ -54,6 +54,7 @@ func TestSplitCredential(t *testing.T) {
 						emit("[DONE]")
 					})
 					got := invoke(t, h, chatPath, key, streamPrompt(), 200)
+					clientFragments(t, got)
 					if echo {
 						if strings.Contains(got, "[DONE]") || strings.Contains(got, end+" after") || !strings.Contains(got, "upstream_error") {
 							t.Fatal("credential-completing event must be blocked")

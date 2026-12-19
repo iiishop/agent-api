@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"database/sql"
@@ -62,7 +63,8 @@ func TestProxyCancel(t *testing.T) {
 	cancelled := make(chan struct{})
 	h, key := gateway(t, "openai", func(w http.ResponseWriter, r *http.Request) {
 		io.Copy(io.Discard, r.Body)
-		fmt.Fprint(w, "data: {}\n\n")
+		// A split Unicode escape must flush even with no next event.
+		fmt.Fprintf(w, "data: "+`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":%q}}]}}]}`+"\n\n", `{"value":"synthetic\u00`)
 		w.(http.Flusher).Flush()
 		select {
 		case <-r.Context().Done():
@@ -80,6 +82,11 @@ func TestProxyCancel(t *testing.T) {
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	line, err := bufio.NewReader(resp.Body).ReadString('\n')
+	if err != nil || !strings.Contains(line, `synthetic\\u00`) {
+		t.Fatal("fragment not flushed")
 	}
 	resp.Body.Close()
 	select {

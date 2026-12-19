@@ -124,6 +124,10 @@ func (c chatRequest) forward(w http.ResponseWriter, r *http.Request, d upstream)
 			return
 		}
 	}
+	if !newStreamGuard(d.key).safe(string(data)) {
+		fail(w, 502)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Write(data)
 }
