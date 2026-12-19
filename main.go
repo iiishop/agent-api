@@ -14,7 +14,17 @@ import (
 	"time"
 )
 
-var usage = errors.New("expected serve, status, models, channel add/list or lease issue/revoke with valid flags")
+var usage = errors.New("invalid command or flags, try agent-api --help")
+
+var examples = map[string]string{
+	"serve":        "Requires AGENT_API_ADMIN. Start the loopback server.\nUsage: agent-api serve",
+	"status":       "Check server health. No token required.\nUsage: agent-api status",
+	"models":       "Requires AGENT_API_KEY. List allowed models.\nUsage: agent-api models",
+	"channel add":  "Requires AGENT_API_ADMIN, --name and --models (comma separated). Add --base-url to enable forwarding.\nUsage: agent-api channel add --name local --models a,b --type ollama --base-url http://127.0.0.1:11434",
+	"channel list": "Requires AGENT_API_ADMIN. List channels and key presence.\nUsage: agent-api channel list",
+	"lease issue":  "Requires AGENT_API_ADMIN, --issue, --models, --limit (>0) and --ttl (>=1s).\nUsage: agent-api lease issue --issue demo --models a,b --limit 10 --ttl 1h",
+	"lease revoke": "Requires AGENT_API_ADMIN and target AGENT_API_KEY.\nUsage: agent-api lease revoke",
+}
 
 const defaultAddr = "127.0.0.1:8080"
 
@@ -30,9 +40,24 @@ func run(args []string) error {
 		return usage
 	}
 	command, args := args[0], args[1:]
+	if command == "--help" || command == "-h" {
+		fmt.Println("Usage: agent-api <command> [--addr IP:port] [--output json]\nUse <command> --help for flags.")
+		for _, cmd := range []string{"serve", "status", "models", "channel add", "channel list", "lease issue", "lease revoke"} {
+			fmt.Println(examples[cmd])
+		}
+		return nil
+	}
 	if command == "channel" || command == "lease" {
 		if len(args) == 0 {
 			return usage
+		}
+		if args[0] == "--help" || args[0] == "-h" {
+			if command == "channel" {
+				fmt.Println(examples["channel add"], "\n"+examples["channel list"])
+			} else {
+				fmt.Println(examples["lease issue"], "\n"+examples["lease revoke"])
+			}
+			return nil
 		}
 		command += " " + args[0]
 		args = args[1:]
@@ -41,7 +66,7 @@ func run(args []string) error {
 	flags.SetOutput(io.Discard)
 	addr := flags.String("addr", defaultAddr, "loopback IP:port")
 	output := flags.String("output", "json", "json")
-	var name, models, issue, ttl, path, dist string
+	var name, models, issue, ttl, path, dist, kind, base, keyEnv string
 	var disabled bool
 	var limit int64
 	switch command {
@@ -49,6 +74,9 @@ func run(args []string) error {
 		flags.StringVar(&path, "db", "agent-api.db", "SQLite path")
 		flags.StringVar(&dist, "web", "web/dist", "static files")
 	case "channel add":
+		flags.StringVar(&kind, "type", "openai", "openai, anthropic, ollama or llama_server")
+		flags.StringVar(&base, "base-url", "", "upstream URL with optional /v1 (omit for listing only)")
+		flags.StringVar(&keyEnv, "api-key-env", "", "name of environment variable holding the upstream key")
 		flags.StringVar(&name, "name", "", "channel name")
 		flags.BoolVar(&disabled, "disabled", false, "disable channel")
 		flags.StringVar(&models, "models", "", "model IDs")
@@ -61,7 +89,14 @@ func run(args []string) error {
 	default:
 		return usage
 	}
-	if flags.Parse(args) != nil || flags.NArg() != 0 || *output != "json" {
+	parseErr := flags.Parse(args)
+	if parseErr == flag.ErrHelp {
+		fmt.Println(examples[command])
+		flags.SetOutput(os.Stdout)
+		flags.PrintDefaults()
+		return nil
+	}
+	if parseErr != nil || flags.NArg() != 0 || *output != "json" {
 		return usage
 	}
 	host, _, err := net.SplitHostPort(*addr)
@@ -83,7 +118,17 @@ func run(args []string) error {
 	case "channel list":
 		return request(*addr, "/admin/channels", admin, nil)
 	case "channel add":
-		return request(*addr, "/admin/channels", admin, channel{name, strings.Split(models, ","), disabled})
+		var upstreamKey string
+		if keyEnv != "" {
+			upstreamKey = os.Getenv(keyEnv)
+			if upstreamKey == "" || upstreamKey == admin || upstreamKey == key {
+				return errors.New("set a dedicated upstream key variable")
+			}
+		}
+		return request(*addr, "/admin/channels", admin, channelInput{
+			channel: channel{Kind: kind, BaseURL: base, Name: name, Models: strings.Split(models, ","), Disabled: disabled},
+			APIKey:  upstreamKey,
+		})
 	case "lease issue":
 		return request(*addr, "/admin/leases", admin, lease{issue, strings.Split(models, ","), limit, ttl})
 	case "lease revoke":
@@ -133,8 +178,8 @@ func request(addr, path, token string, input any) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
-		json.NewEncoder(os.Stdout).Encode(map[string]string{"error": http.StatusText(resp.StatusCode)})
-		return fmt.Errorf("HTTP %d", resp.StatusCode)
+		msg, _ := json.Marshal(map[string]any{"error": http.StatusText(resp.StatusCode), "status": resp.StatusCode})
+		return errors.New(string(msg))
 	}
 	var result json.RawMessage
 	if json.NewDecoder(resp.Body).Decode(&result) != nil {

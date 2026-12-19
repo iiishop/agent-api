@@ -38,13 +38,18 @@ func routes(db *sql.DB, admin, dist string, now func() time.Time) http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		reply(w, 200, map[string]string{"status": "ok"})
 	})
-	mux.HandleFunc("GET /v1/models", func(w http.ResponseWriter, r *http.Request) {
+	agent := func(w http.ResponseWriter, r *http.Request) {
 		key := bearer(r)
 		if key == "" || key == admin {
 			fail(w, 401)
 			return
 		}
-		list, err := allowed(db, key, now())
+		var chat chatRequest
+		if r.Method == "POST" && !chat.read(w, r) {
+			fail(w, 400)
+			return
+		}
+		list, dest, err := allowed(db, key, now(), chat.model)
 		if err == sql.ErrNoRows {
 			fail(w, 401)
 			return
@@ -53,11 +58,21 @@ func routes(db *sql.DB, admin, dist string, now func() time.Time) http.Handler {
 			fail(w, 500)
 			return
 		}
+		if r.Method == "POST" {
+			if dest.base == "" {
+				fail(w, 403)
+				return
+			}
+			chat.forward(w, r, dest)
+			return
+		}
 		reply(w, 200, struct {
 			Object string  `json:"object"`
 			Data   []model `json:"data"`
 		}{"list", list})
-	})
+	}
+	mux.HandleFunc("GET /v1/models", agent)
+	mux.HandleFunc("POST /v1/chat/completions", agent)
 	manage := http.NewServeMux()
 	mux.Handle("/admin/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if admin == "" || subtle.ConstantTimeCompare([]byte(bearer(r)), []byte(admin)) != 1 {
@@ -67,13 +82,13 @@ func routes(db *sql.DB, admin, dist string, now func() time.Time) http.Handler {
 		manage.ServeHTTP(w, r)
 	}))
 	manage.HandleFunc("POST /admin/channels", func(w http.ResponseWriter, r *http.Request) {
-		var c channel
-		if !decode(w, r, &c) || !valid(c.Name) || !validModels(c.Models) {
+		var c channelInput
+		if !decode(w, r, &c) || !c.validate() || c.APIKey == admin || strings.HasPrefix(c.APIKey, "lease_") {
 			fail(w, 400)
 			return
 		}
 		ids, _ := json.Marshal(c.Models)
-		_, err := db.Exec("INSERT INTO channels(name,models,disabled) VALUES(?,?,?)", c.Name, string(ids), c.Disabled)
+		_, err := db.Exec("INSERT INTO channels(name,models,disabled,type,base_url,api_key) VALUES(?,?,?,?,?,?)", c.Name, string(ids), c.Disabled, c.Kind, c.BaseURL, c.APIKey)
 		if duplicate(err) {
 			fail(w, 409)
 			return
@@ -82,20 +97,20 @@ func routes(db *sql.DB, admin, dist string, now func() time.Time) http.Handler {
 			fail(w, 500)
 			return
 		}
-		reply(w, 201, c)
+		reply(w, 201, channelInfo{c.channel, c.APIKey != ""})
 	})
 	manage.HandleFunc("GET /admin/channels", func(w http.ResponseWriter, r *http.Request) {
-		rows, err := db.Query("SELECT name,models,disabled FROM channels ORDER BY name")
+		rows, err := db.Query("SELECT name,models,disabled,type,base_url,api_key<>'' FROM channels ORDER BY name")
 		if err != nil {
 			fail(w, 500)
 			return
 		}
 		defer rows.Close()
-		list := []channel{}
+		list := []channelInfo{}
 		for rows.Next() {
-			var c channel
+			var c channelInfo
 			var raw []byte
-			if rows.Scan(&c.Name, &raw, &c.Disabled) != nil || json.Unmarshal(raw, &c.Models) != nil {
+			if rows.Scan(&c.Name, &raw, &c.Disabled, &c.Kind, &c.BaseURL, &c.HasAPIKey) != nil || json.Unmarshal(raw, &c.Models) != nil {
 				fail(w, 500)
 				return
 			}
