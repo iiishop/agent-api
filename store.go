@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -13,7 +14,7 @@ import (
 )
 
 const schema = `
-BEGIN;
+
 CREATE TABLE IF NOT EXISTS channels(
  name TEXT PRIMARY KEY NOT NULL,
  models TEXT NOT NULL CHECK(json_valid(models)),
@@ -41,8 +42,7 @@ CREATE TABLE IF NOT EXISTS settings(
  id INTEGER PRIMARY KEY CHECK(id=1),
  global_limit INTEGER CHECK(global_limit>=0)
 );
-INSERT OR IGNORE INTO settings(id) VALUES(1);
-COMMIT;`
+INSERT OR IGNORE INTO settings(id) VALUES(1);`
 
 func openStore(path string) (*sql.DB, error) {
 	if path == "" {
@@ -52,20 +52,64 @@ func openStore(path string) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	u := url.URL{Scheme: "file", Path: filepath.ToSlash(abs), RawQuery: "_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)"}
+	// SQLite may otherwise create a database readable by other local users.
+	file, err := os.OpenFile(abs, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	info, err := file.Stat()
+	if err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0077 != 0 {
+		err = file.Chmod(0600)
+	}
+	closeErr := file.Close()
+	if err != nil || closeErr != nil {
+		return nil, errors.Join(err, closeErr)
+	}
+	u := url.URL{Scheme: "file", Path: filepath.ToSlash(abs), RawQuery: "_txlock=immediate&_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)"}
 	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	if _, err = db.Exec(schema); err != nil {
+	if err = migrate(db); err != nil {
 		db.Close()
 		return nil, err
 	}
 	return db, nil
 }
 
+// The original schema has no user_version. Serialize inspection and DDL
+// with startup in other processes, and keep existing channel rows inert.
+func migrate(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(schema); err != nil {
+		return err
+	}
+
+	var version int
+	if err := tx.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		return err
+	}
+	if version == 0 {
+		if _, err := tx.Exec(`ALTER TABLE channels ADD COLUMN type TEXT NOT NULL DEFAULT 'openai';
+ ALTER TABLE channels ADD COLUMN base_url TEXT NOT NULL DEFAULT '';
+ ALTER TABLE channels ADD COLUMN api_key TEXT NOT NULL DEFAULT '';
+ PRAGMA user_version=1;`); err != nil {
+			return err
+		}
+	} else if version != 1 {
+		return errors.New("unknown database version")
+	}
+	return tx.Commit()
+}
+
 type channel struct {
+	Kind     string   `json:"type"`
+	BaseURL  string   `json:"base_url"`
 	Name     string   `json:"name"`
 	Models   []string `json:"models"`
 	Disabled bool     `json:"disabled"`
@@ -99,26 +143,90 @@ type model struct {
 	Object string `json:"object"`
 }
 
-// Keep a valid empty scope distinct from an invalid credential.
-func allowed(db *sql.DB, key string, now time.Time) ([]model, error) {
-	var ids string
-	err := db.QueryRow(`SELECT models FROM leases WHERE key_hash=? AND status='active' AND expires_at>?`, digest(key), now.UnixMilli()).Scan(&ids)
-	if err != nil {
-		return nil, err
+type channelInput struct {
+	channel
+	APIKey string `json:"api_key,omitempty"`
+}
+type channelInfo struct {
+	channel
+	HasAPIKey bool `json:"has_api_key"`
+}
+
+func (c *channelInput) validate() bool {
+	if c.Kind == "" {
+		c.Kind = "openai"
 	}
-	rows, err := db.Query(`SELECT DISTINCT m.value FROM channels c,json_each(c.models) m
- WHERE c.disabled=0 AND m.value IN (SELECT value FROM json_each(?)) ORDER BY m.value`, ids)
+	switch c.Kind {
+	case "openai", "anthropic", "ollama", "llama_server":
+	default:
+		return false
+	}
+	if !valid(c.Name) || !validModels(c.Models) {
+		return false
+	}
+	if c.BaseURL == "" {
+		return c.APIKey == ""
+	}
+	u, err := url.Parse(c.BaseURL)
+	if err != nil || u.Hostname() == "" || u.User != nil || strings.ContainsAny(c.BaseURL, "?#") || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	for _, ch := range c.APIKey {
+		if ch < 33 || ch > 126 {
+			return false
+		}
+	}
+	if c.APIKey != "" && (strings.Contains(c.Name, c.APIKey) || strings.Contains(c.BaseURL, c.APIKey) || strings.Contains(strings.Join(c.Models, ", "), c.APIKey)) {
+		return false
+	}
+	c.BaseURL = strings.TrimRight(c.BaseURL, "/")
+	return true
+}
+
+type upstream struct{ kind, base, key string }
+
+// A single snapshot distinguishes an invalid credential (no rows) from
+// a valid lease without matches (one NULL row). Only load a key for chat.
+func allowed(db *sql.DB, key string, now time.Time, target string) ([]model, upstream, error) {
+	var dest upstream
+	rows, err := db.Query(`WITH candidates AS (
+ SELECT c.name,c.type,c.base_url,m.value AS model,
+ CASE WHEN ?<>'' THEN c.api_key END AS secret
+ FROM channels c,json_each(c.models) m
+ WHERE c.disabled=0 AND (?='' OR (m.value=? AND c.base_url<>''))
+ )
+ SELECT DISTINCT c.model,c.type,c.base_url,c.secret,c.name FROM leases l
+ LEFT JOIN candidates c ON c.model IN (SELECT value FROM json_each(l.models))
+ WHERE l.key_hash=? AND l.status='active' AND l.expires_at>?
+ ORDER BY c.model,c.name`, target, target, target, digest(key), now.UnixMilli())
 	if err != nil {
-		return nil, err
+		return nil, dest, err
 	}
 	defer rows.Close()
-	result := []model{}
+	list := []model{}
+	found := false
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
+		found = true
+		var id, kind, base, secret, name sql.NullString
+		if err := rows.Scan(&id, &kind, &base, &secret, &name); err != nil {
+			return nil, dest, err
 		}
-		result = append(result, model{id, "model"})
+		if !id.Valid {
+			continue
+		}
+		if target != "" {
+			dest = upstream{kind.String, base.String, secret.String}
+			break
+		}
+		if len(list) == 0 || list[len(list)-1].ID != id.String {
+			list = append(list, model{id.String, "model"})
+		}
 	}
-	return result, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, dest, err
+	}
+	if !found {
+		return nil, dest, sql.ErrNoRows
+	}
+	return list, dest, nil
 }
