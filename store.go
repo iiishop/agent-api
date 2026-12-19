@@ -117,13 +117,15 @@ func migrate(db *sql.DB) error {
  ALTER TABLE usage_logs ADD COLUMN cache_write_tokens INTEGER NOT NULL DEFAULT 0;
  CREATE INDEX usage_key ON usage_logs(lease_hash);
  CREATE INDEX usage_channel ON usage_logs(channel);
- CREATE INDEX usage_pending ON usage_logs(status) WHERE status='pending';
  PRAGMA user_version=2;`)
 		if err != nil {
 			return err
 		}
 	} else if version != 2 {
 		return errors.New("unknown database version")
+	}
+	if _, err := tx.Exec("CREATE INDEX IF NOT EXISTS usage_reserved ON usage_logs(lease_hash,channel) WHERE " + reservedUsage); err != nil {
+		return err
 	}
 	return tx.Commit()
 }

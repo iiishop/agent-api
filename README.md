@@ -83,9 +83,11 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 
 启动时事务升级 SQLite 至 v2，升级前停服并备份，降级须恢复备份。用量为数据库内累计值。准入时原子检查授权和额度，任一受限范围有在途请求或累计已达上限即返回 429，不发往上游、不新增账本行。上游返回 429 则记录 upstream_429，扣减 0。单次调用的实际用量要到上游响应后才知道，最后一笔可能越过剩余额度，后续请求会被拦截。
 
-流式按累计快照结算，断流只计已收到的用量。使用支持 usage 的上游，OpenAI 流式请显式传 `"stream_options":{"include_usage":true}`。未报告用量的成功请求记 no_usage，无法据此扣减。崩溃或结算失败留下的 pending 会持续阻止相关范围准入。通过 logs 查行 ID，停掉所有共用该库的服务并备份，对账确认实际用量后，在 SQLite 事务内按 ID 和 status='pending' 条件更新 usage_logs 的四项计数、units（合计）和 status（reconciled），确认仅一行变更再提交。不要直接删除记录。
+流式按累计快照结算。请使用支持 usage 的上游，OpenAI 流式请显式传 `"stream_options":{"include_usage":true}`。收到完整用量后断开仍按实结算。上游明确拒绝的请求释放预留。
 
-- Node 24 下执行 `cd web && npm ci && npm run build`，从仓库根目录启动 Go，打开 http://127.0.0.1:8080/ 。可用 `--web` 指定可信构建目录。总览仅输入临时 Key。开发时在 web 目录运行 `npm run dev`，代理指向默认 Go 地址。
+上游接受请求后，如果未报告有效用量（no_usage）、仅收到部分计数（partial_usage）、响应中断（interrupted）或客户端断开且没有计数（disconnected 且 units 为 0），网关保留已有计数并继续占用该 Key 和已设限的渠道、全局额度。后续命中任一范围返回 429，重启后仍生效。该 Key 在 `list --all` 显示 unresolved，默认列表隐藏。崩溃或结算失败留下的 pending 也会阻止准入。
+
+恢复时通过 `GET /admin/usage?group=logs` 核对行 ID 和状态，确认请求已结束，停掉所有共用该库的服务并备份。根据上游记录核实完整用量，在 SQLite 事务中按 ID 和原状态匹配 usage_logs 行，覆盖四项计数、units（合计）和 status（改为 reconciled），确认仅一行变更再提交。不要累加部分计数、删除记录或在用量未核实时释放预留。重启后按修正后的余额准入。
 
 ## 验证
 

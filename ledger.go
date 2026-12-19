@@ -18,8 +18,10 @@ type meter struct {
 	Total  int64 `json:"total_tokens"`
 }
 
-func (m *meter) observe(data []byte) {
+func (a *attempt) observe(data []byte) {
+	m := &a.meter
 	var event struct {
+		Type    string
 		Usage   json.RawMessage
 		Message struct{ Usage json.RawMessage }
 	}
@@ -43,6 +45,19 @@ func (m *meter) observe(data []byte) {
 		if json.Unmarshal(raw, &u) != nil {
 			continue
 		}
+		// Anthropic starts with provisional counters. Only a later
+		// message_delta reports cumulative output for this stream.
+		var fields map[string]*json.RawMessage
+		if json.Unmarshal(raw, &fields) != nil {
+			continue
+		}
+		input := fields["prompt_tokens"] != nil || fields["input_tokens"] != nil
+		output := fields["completion_tokens"] != nil || fields["output_tokens"] != nil
+		if event.Type == "message_start" {
+			a.startedWithInput = input
+		} else if u.Total > 0 || output && (input || event.Type == "message_delta" && a.startedWithInput) {
+			a.measured = true
+		}
 		m.Read = max(m.Read, u.Read, u.Cached, u.Details.Cached)
 		m.Write = max(m.Write, u.Write, u.Creation)
 		m.Input = max(m.Input, u.Input, max(0, u.Prompt)-m.Read)
@@ -53,9 +68,17 @@ func (m *meter) observe(data []byte) {
 
 type attempt struct {
 	meter
-	id     int64
-	status string
+	id               int64
+	status           string
+	accepted         bool
+	measured         bool
+	startedWithInput bool
 }
+
+// Include zero-unit disconnections recorded by earlier v2 servers.
+const unresolvedUsage = `(status IN ('no_usage','partial_usage','interrupted') OR (status='disconnected' AND units=0))`
+
+const reservedUsage = `(status='pending' OR ` + unresolvedUsage + `)`
 
 // BEGIN IMMEDIATE serializes the check and reservation across processes.
 // Until the supplier reports usage, one call owns the remaining budget
@@ -80,7 +103,7 @@ func (a *attempt) reserve(db *sql.DB, key, model string, now func() time.Time) (
 	hash := digest(key)
 	var blocked bool
 	err = tx.QueryRow(`SELECT
- EXISTS(SELECT 1 FROM usage_logs WHERE status='pending' AND
+ EXISTS(SELECT 1 FROM usage_logs WHERE `+reservedUsage+` AND
  (lease_hash=l.key_hash OR (c.quota IS NOT NULL AND channel=c.name) OR s.global_limit IS NOT NULL))
  OR l.quota <= (SELECT coalesce(sum(units),0) FROM usage_logs WHERE lease_hash=l.key_hash)
  OR (c.quota IS NOT NULL AND c.quota <= (SELECT coalesce(sum(units),0) FROM usage_logs WHERE channel=c.name))
@@ -103,12 +126,21 @@ func (a *attempt) reserve(db *sql.DB, key, model string, now func() time.Time) (
 	a.status = "failed"
 	return d, 0
 }
+
 func (a *attempt) finish(db *sql.DB, r *http.Request, start time.Time) {
-	if a.status == "ok" && a.Total == 0 {
-		a.status = "no_usage"
-	}
-	if r.Context().Err() != nil {
-		a.status = "disconnected"
+	// Preserve provisional counters, but release the reservation only
+	// when the provider reports complete usage or rejects the request.
+	if a.accepted {
+		switch {
+		case !a.measured && a.Total > 0:
+			a.status = "partial_usage"
+		case r.Context().Err() != nil || a.status == "disconnected":
+			a.status = "disconnected"
+		case a.Total == 0 && a.status == "ok":
+			a.status = "no_usage"
+		case a.Total == 0:
+			a.status = "interrupted"
+		}
 	}
 	_, err := db.Exec(`UPDATE usage_logs SET status=?,duration_ms=?,units=?,input_tokens=?,output_tokens=?,cache_read_tokens=?,cache_write_tokens=? WHERE id=? AND status='pending'`, a.status, time.Since(start).Milliseconds(), a.Total, a.Input, a.Output, a.Read, a.Write, a.id)
 	if err != nil {

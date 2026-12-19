@@ -17,7 +17,7 @@ func TestCompatibleRequestParameters(t *testing.T) {
 		"response_format":{"type":"json_object"},"vendor_extra":[9007199254740993,null,{"enabled":false}]`
 	plain := strings.TrimSuffix(prompt, "}") + params + `,"max_tokens":2048,"stream":false}`
 	stream := strings.TrimSuffix(prompt, "}") + params + `,"max_completion_tokens":4096,"stream":true,"stream_options":{"include_usage":true}}`
-	const reply = `{"choices":[{"message":{"content":"ok"}}]}`
+	const reply = `{"choices":[{"message":{"content":"ok"}}],"usage":{"total_tokens":2}}`
 	const events = "data: " + `{"choices":[{"delta":{"content":"ok"}}]}` + "\n\ndata: [DONE]\n\n"
 	for _, kind := range []string{"openai", "ollama", "llama_server"} {
 		t.Run(kind, func(t *testing.T) {

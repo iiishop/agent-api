@@ -139,20 +139,7 @@ func TestStreamSettlement(t *testing.T) {
 			t.Error("cancel not propagated")
 		}
 	})
-	server := httptest.NewServer(h)
-	req, _ := http.NewRequest("POST", server.URL+chatPath, strings.NewReader(streamPrompt()))
-	req.Header.Set("Authorization", "Bearer "+key)
-	resp, err := server.Client().Do(req)
-	if err != nil {
-		server.Close()
-		t.Fatal(err)
-	}
-	_, err = bufio.NewReader(resp.Body).ReadString('\n')
-	resp.Body.Close()
-	server.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
+	disconnectAfterEvent(t, h, key)
 	logs := invoke(t, h, "/admin/usage?group=logs", "admin", "", 200)
 	for _, field := range []string{`"status":"disconnected"`, `"total_tokens":10`, `"input_tokens":5`, `"cache_read_tokens":2`, `"output_tokens":3`} {
 		if !strings.Contains(logs, field) {
@@ -251,5 +238,174 @@ func TestAuditTTL(t *testing.T) {
 	all := invoke(t, h, "/admin/leases?all=true", "admin", "", 200)
 	if strings.Contains(all, v.Key) || strings.Count(all, `"status":"expired"`) != 2 {
 		t.Fatal("expired keys not redacted")
+	}
+}
+
+func disconnectAfterEvent(t *testing.T, h http.Handler, key string) {
+	t.Helper()
+	server := httptest.NewServer(h)
+	req, _ := http.NewRequest("POST", server.URL+chatPath, strings.NewReader(streamPrompt()))
+	req.Header.Set("Authorization", "Bearer "+key)
+	resp, err := server.Client().Do(req)
+	if err != nil {
+		server.Close()
+		t.Fatal(err)
+	}
+	line, err := bufio.NewReader(resp.Body).ReadString('\n')
+	resp.Body.Close()
+	server.Close()
+	if resp.StatusCode != 200 || !strings.HasPrefix(line, "data: ") {
+		t.Fatal("no first event")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUnmeteredReservation(t *testing.T) {
+	for _, scope := range []string{"key", "channel", "global"} {
+		for _, mode := range []string{"plain", "stream", "cancel", "truncated"} {
+			t.Run(scope+"/"+mode, func(t *testing.T) {
+				var calls atomic.Int32
+				s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					io.Copy(io.Discard, r.Body)
+					if calls.Add(1) > 1 {
+						fmt.Fprint(w, `{"usage":{"total_tokens":1}}`)
+						return
+					}
+					if mode == "plain" {
+						fmt.Fprint(w, `{"choices":[{"message":{"content":"hello"}}]}`)
+						return
+					}
+					fmt.Fprint(w, "data: "+`{"choices":[{"delta":{"content":"hello"}}]}`+"\n\n")
+					w.(http.Flusher).Flush()
+					switch mode {
+					case "stream":
+						fmt.Fprint(w, "data: [DONE]\n\n")
+					case "cancel":
+						select {
+						case <-r.Context().Done():
+						case <-time.After(3 * time.Second):
+							t.Error("cancel not propagated")
+						}
+					}
+				}))
+				defer s.Close()
+				path := t.TempDir() + "/db"
+				open := func() *sql.DB {
+					db, err := openStore(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { db.Close() })
+					return db
+				}
+				db := open()
+				h := routes(db, "admin", "", time.Now)
+				extra := ""
+				if scope == "channel" {
+					extra = `,"quota":2`
+				}
+				if scope == "global" {
+					invoke(t, h, "/admin/settings", "admin", `{"global_limit":2}`, 200)
+				}
+				for _, model := range []string{"m", "n"} {
+					invoke(t, h, "/admin/channels", "admin", fmt.Sprintf(`{"name":%q,"models":[%q],"base_url":%q%s}`, model, model, s.URL, extra), 201)
+				}
+				issue := func() string {
+					var v leaseView
+					if json.Unmarshal([]byte(invoke(t, h, "/admin/leases", "admin", `{"name":"a","purpose":"test","quota":2}`, 201)), &v) != nil {
+						t.Fatal("issue")
+					}
+					return v.Key
+				}
+				key := issue()
+				switch mode {
+				case "plain":
+					invoke(t, h, chatPath, key, prompt, 200)
+				case "cancel":
+					disconnectAfterEvent(t, h, key)
+				default:
+					invoke(t, h, chatPath, key, streamPrompt(), 200)
+				}
+				db.Close()
+				db = open()
+				h = routes(db, "admin", "", time.Now)
+				var status string
+				var units int
+				if err := db.QueryRow("SELECT status,units FROM usage_logs WHERE id=1").Scan(&status, &units); err != nil || units != 0 || status == "pending" {
+					t.Fatalf("settlement %s %d %v", status, units, err)
+				}
+				audit := invoke(t, h, "/admin/leases?all=true", "admin", "", 200)
+				if !strings.Contains(audit, `"status":"unresolved"`) || strings.Contains(audit, key) || strings.TrimSpace(invoke(t, h, "/admin/leases", "admin", "", 200)) != "[]" {
+					t.Fatal("held key advertised as reusable")
+				}
+				if scope != "key" {
+					key = issue()
+				}
+				body := prompt
+				if scope == "global" {
+					body = strings.Replace(prompt, `"m"`, `"n"`, 1)
+				}
+				for range 2 {
+					invoke(t, h, chatPath, key, body, 429)
+				}
+				if calls.Load() != 1 {
+					t.Fatal("reservation lost")
+				}
+				db.Close()
+				repair, err := sql.Open("sqlite", path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = repair.Exec("UPDATE usage_logs SET status='reconciled',units=1,input_tokens=1 WHERE id=1 AND status=?", status)
+				repair.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+				h = routes(open(), "admin", "", time.Now)
+				invoke(t, h, chatPath, key, body, 200)
+				invoke(t, h, chatPath, key, body, 429)
+				if calls.Load() != 2 {
+					t.Fatal("recovery failed")
+				}
+			})
+		}
+	}
+}
+
+func TestPartialAnthropicUsage(t *testing.T) {
+	h, key := gateway(t, "anthropic", func(w http.ResponseWriter, r *http.Request) {
+		for _, line := range []string{
+			`{"type":"message_start","message":{"id":"a","usage":{"input_tokens":2,"output_tokens":1}}}`,
+			`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"hello"}}`} {
+			fmt.Fprintf(w, "data: %s\n\n", line)
+		}
+	})
+	invoke(t, h, chatPath, key, streamPrompt(), 200)
+	invoke(t, h, chatPath, key, prompt, 429)
+	logs := invoke(t, h, "/admin/usage?group=logs", "admin", "", 200)
+	if !strings.Contains(logs, `"status":"partial_usage"`) || !strings.Contains(logs, `"total_tokens":3`) {
+		t.Fatal(logs)
+	}
+}
+
+func TestRejectedAndMeasuredRelease(t *testing.T) {
+	var calls atomic.Int32
+	h, key := gateway(t, "openai", func(w http.ResponseWriter, r *http.Request) {
+		switch calls.Add(1) {
+		case 1:
+			w.WriteHeader(429)
+		case 2:
+			fmt.Fprint(w, `{"usage":{"total_tokens":2}}`)
+		default:
+			fmt.Fprint(w, `{"usage":{"prompt_tokens":5,"completion_tokens":3}}`)
+		}
+	})
+	for _, want := range []int{429, 200, 200, 429} {
+		invoke(t, h, chatPath, key, prompt, want)
+	}
+	if calls.Load() != 3 {
+		t.Fatal(calls.Load())
 	}
 }

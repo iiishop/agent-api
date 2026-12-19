@@ -130,6 +130,7 @@ func (c chatRequest) forward(w http.ResponseWriter, r *http.Request, d upstream,
 		fail(w, 502)
 		return
 	}
+	a.accepted = true
 	if c.stream {
 		c.relay(w, resp.Body, d, a)
 		return

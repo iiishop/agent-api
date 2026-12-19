@@ -88,7 +88,8 @@ func issueLease(db *sql.DB, w http.ResponseWriter, r *http.Request, box cipher.A
 	}{v, end.UnixMilli()})
 }
 func listLeases(db *sql.DB, w http.ResponseWriter, r *http.Request, box cipher.AEAD, now time.Time) {
-	rows, err := db.Query(`SELECT l.id,l.issue,l.purpose,l.models,l.quota,l.issued_at,l.expires_at,l.status,l.key_hash,l.sealed,coalesce(sum(u.units),0)
+	rows, err := db.Query(`SELECT l.id,l.issue,l.purpose,l.models,l.quota,l.issued_at,l.expires_at,l.status,l.key_hash,l.sealed,coalesce(sum(u.units),0),
+ EXISTS(SELECT 1 FROM usage_logs WHERE lease_hash=l.key_hash AND ` + unresolvedUsage + `)
  FROM leases l LEFT JOIN usage_logs u ON l.key_hash=u.lease_hash GROUP BY l.key_hash ORDER BY l.issued_at DESC,l.id`)
 	if err != nil {
 		fail(w, 500)
@@ -99,7 +100,8 @@ func listLeases(db *sql.DB, w http.ResponseWriter, r *http.Request, box cipher.A
 	for rows.Next() {
 		var v leaseView
 		var hash, sealed, models []byte
-		if rows.Scan(&v.ID, &v.Name, &v.Purpose, &models, &v.Quota, &v.Issued, &v.Expires, &v.Status, &hash, &sealed, &v.Used) != nil || json.Unmarshal(models, &v.Models) != nil {
+		var held bool
+		if rows.Scan(&v.ID, &v.Name, &v.Purpose, &models, &v.Quota, &v.Issued, &v.Expires, &v.Status, &hash, &sealed, &v.Used, &held) != nil || json.Unmarshal(models, &v.Models) != nil {
 			fail(w, 500)
 			return
 		}
@@ -109,6 +111,8 @@ func listLeases(db *sql.DB, w http.ResponseWriter, r *http.Request, box cipher.A
 			v.Status = "expired"
 		case v.Issued > now.UnixMilli():
 			v.Status = "scheduled"
+		case held:
+			v.Status = "unresolved"
 		case v.Used >= v.Quota:
 			v.Status = "exhausted"
 		default:
