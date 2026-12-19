@@ -163,6 +163,7 @@ func (c chatRequest) relay(w http.ResponseWriter, body io.Reader, d upstream) {
 	var event []string
 	size := 0
 	started := false
+	guard := newStreamGuard(d.key)
 	state := messageStream{model: c.model, created: time.Now().Unix()}
 	send := func(data string) bool {
 		if !started {
@@ -210,7 +211,11 @@ func (c chatRequest) relay(w http.ResponseWriter, body io.Reader, d upstream) {
 				break
 			}
 			data = string(chunk)
-		} else {
+		}
+		if !guard.safe(data) {
+			break
+		}
+		if d.kind != "anthropic" {
 			data = strings.ReplaceAll(data, "\n", "\ndata: ")
 		}
 		if !send(data) {
