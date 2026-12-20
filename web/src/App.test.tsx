@@ -20,6 +20,7 @@ function setup() {
       new Promise<Response>(resolve => pending.push(resolve)))
   vi.stubGlobal('fetch', fetchMock)
   render(<App />)
+  fireEvent.click(screen.getByRole('button', { name: '模型查询' }))
   const input = screen.getByLabelText('临时 Key') as HTMLInputElement
   const edit = (value: string) => fireEvent.change(input, { target: { value } })
   const submit = () => fireEvent.submit(input.form!)
@@ -29,7 +30,7 @@ function setup() {
 
 it('queries only after submit and invalidates results on edit, clear and navigation', async () => {
   const { input, fetchMock, edit, submit, finish } = setup()
-  await screen.findByText(/运行正常/)
+  await screen.findByText(/网关正常/)
   edit('test-a')
   expect(fetchMock).toHaveBeenCalledTimes(1)
   submit()
@@ -48,8 +49,8 @@ it('queries only after submit and invalidates results on edit, clear and navigat
   edit('test-c')
   submit()
   await finish(2, list('third'))
-  fireEvent.click(screen.getByText('渠道'))
-  fireEvent.click(screen.getByText('总览'))
+  fireEvent.click(screen.getByRole('button', { name: '上游渠道' }))
+  fireEvent.click(screen.getByRole('button', { name: '模型查询' }))
   expect(screen.queryByText('third')).toBeNull()
   expect((screen.getByLabelText('临时 Key') as HTMLInputElement).value).toBe('')
 })
@@ -74,4 +75,16 @@ it.each([401, 403])('ignores stale success and rejection, clears on current %i',
   screen.getByText(/鉴权失败/)
   await vi.advanceTimersByTimeAsync(15000)
   expect(fetchMock.mock.calls.filter(([url]) => url === '/v1/models')).toHaveLength(4)
+})
+
+it('refreshes health together with an active model query', async () => {
+  const { edit, submit, finish, fetchMock } = setup()
+  edit('temporary')
+  submit()
+  await finish(0, list('old'))
+  const count = fetchMock.mock.calls.length
+  fireEvent.click(screen.getByText('刷新模型'))
+  expect(fetchMock.mock.calls.slice(count).map(([path]) => path).sort()).toEqual(['/healthz', '/v1/models'])
+  await finish(1, new Response(null, { status: 401 }))
+  expect(screen.queryByText('old')).toBeNull()
 })

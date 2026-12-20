@@ -1,0 +1,105 @@
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, expect, it, vi } from 'vitest'
+import { App } from './App'
+
+afterEach(() => {
+  cleanup()
+  vi.unstubAllGlobals()
+})
+
+function setup() {
+  let status = 200
+  let revoked = false
+  const current = {
+    id: 'one',
+    name: 'test-active',
+    purpose: 'demo',
+    models: ['a'],
+    status: 'active',
+    issued_at: 1000,
+    expires_at: Math.floor(Date.now() / 1000) + 3600,
+    api_url: 'http://localhost/v1',
+    quota: 100,
+    used_tokens: 7,
+    key_available: true,
+    key: 'synthetic-lease',
+  }
+  const mock = vi.fn(async (url: string) => {
+    if (url === '/healthz') return Response.json({ status: 'ok' })
+    if (status !== 200) return new Response('sensitive detail', { status })
+    if (url === '/admin/settings') return Response.json({ global_limit: null })
+    if (url === '/admin/channels') return Response.json([])
+    if (url === '/admin/leases?all=true')
+      return Response.json([
+        { ...current, status: revoked ? 'revoked' : 'active' },
+        { ...current, id: 'two', name: 'test-legacy', key_available: false, key: undefined },
+        {
+          ...current,
+          id: 'three',
+          name: 'test-held',
+          status: 'unresolved',
+          key_available: false,
+          key: undefined,
+        },
+      ])
+    throw new Error()
+  })
+  vi.stubGlobal('fetch', mock)
+  render(<App />)
+  return {
+    mock,
+    revoke: () => {
+      revoked = true
+    },
+    respond: (code: number) => {
+      status = code
+    },
+    login: async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'API Key' }))
+      const input = screen.getByLabelText('管理员令牌') as HTMLInputElement
+      fireEvent.change(input, { target: { value: 'synthetic-admin' } })
+      expect(mock.mock.calls.filter(([url]) => url.startsWith('/admin'))).toHaveLength(0)
+      fireEvent.submit(input.form!)
+      await screen.findByText('test-active')
+    },
+  }
+}
+
+it('clears the management view on denial and never persists either credential', async () => {
+  const setItem = vi.fn()
+  vi.stubGlobal('localStorage', { setItem })
+  vi.stubGlobal('sessionStorage', { setItem })
+  const { login, respond, mock } = setup()
+  await login()
+  expect(document.body.textContent).not.toMatch(/synthetic/)
+  expect(setItem).not.toHaveBeenCalled()
+  const count = mock.mock.calls.length
+  respond(403)
+  fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+  await screen.findByLabelText('管理员令牌')
+  expect(mock.mock.calls.slice(count).map(([path]) => path)).toContain('/healthz')
+  expect(screen.queryByText(/test-active|sensitive detail/)).toBeNull()
+})
+
+it('locks stale actions, recovers, and checks for external revocation before copying', async () => {
+  const { login, respond, revoke } = setup()
+  const writeText = vi.fn()
+  vi.stubGlobal('navigator', { clipboard: { writeText } })
+  await login()
+  screen.getByText(/旧 Key/)
+  respond(503)
+  fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+  await screen.findByText('重试')
+  expect(screen.queryByText('复制 Key')).toBeNull()
+  respond(200)
+  fireEvent.click(screen.getByText('重试'))
+  await waitFor(() => expect(screen.queryByText('重试')).toBeNull())
+  revoke()
+  fireEvent.click(screen.getByText('复制 Key'))
+  await waitFor(() => expect(screen.queryByText('test-active')).toBeNull())
+  expect(writeText).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: /历史/ }))
+  screen.getByText('待对账')
+  screen.getByText('test-active')
+  expect(screen.queryByRole('button', { name: /撤销|删除|复制/ })).toBeNull()
+})
