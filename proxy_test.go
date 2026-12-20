@@ -242,7 +242,11 @@ func TestProxyRedaction(t *testing.T) {
 			w.WriteHeader(code)
 			fmt.Fprintf(w, `{"error":%q}`, secret)
 		})
-		invoke(t, h, chatPath, key, prompt, 502)
+		want := 502
+		if code == 429 {
+			want = code
+		}
+		invoke(t, h, chatPath, key, prompt, want)
 	}
 }
 

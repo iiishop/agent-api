@@ -58,6 +58,21 @@ func messagesRequest(data []byte) ([]byte, error) {
 		Temperature   *float64
 		TopP          *float64 `json:"top_p"`
 		Stop          any
+		Thinking      json.RawMessage
+		Metadata      json.RawMessage
+		TopK          json.RawMessage            `json:"top_k"`
+		StopSequences json.RawMessage            `json:"stop_sequences"`
+		CacheControl  json.RawMessage            `json:"cache_control"`
+		ServiceTier   json.RawMessage            `json:"service_tier"`
+		OutputConfig  map[string]json.RawMessage `json:"output_config"`
+		Effort        string                     `json:"reasoning_effort"`
+		Reasoning     struct{ Effort string }
+		Format        struct {
+			Type       string
+			JSONSchema struct {
+				Schema json.RawMessage
+			} `json:"json_schema"`
+		} `json:"response_format"`
 	}
 	if json.Unmarshal(data, &in) != nil {
 		return nil, invalidMessage
@@ -69,13 +84,41 @@ func messagesRequest(data []byte) ([]byte, error) {
 		in.Max = 4096
 	}
 	out := object{"model": in.Model, "stream": in.Stream, "max_tokens": in.Max}
+	// Forward native Messages options without decoding their nested values.
+	for name, value := range map[string]json.RawMessage{
+		"thinking": in.Thinking, "metadata": in.Metadata, "top_k": in.TopK,
+		"cache_control": in.CacheControl, "service_tier": in.ServiceTier,
+	} {
+		if value != nil {
+			out[name] = value
+		}
+	}
+	// Effort is independent of the thinking budget. Explicit Messages fields win.
+	config := object{}
+	if in.Effort == "" {
+		in.Effort = in.Reasoning.Effort
+	}
+	if in.Effort != "" {
+		config["effort"] = in.Effort
+	}
+	if in.Format.Type == "json_schema" && in.Format.JSONSchema.Schema != nil {
+		config["format"] = object{"type": "json_schema", "schema": in.Format.JSONSchema.Schema}
+	}
+	for name, value := range in.OutputConfig {
+		config[name] = value
+	}
+	if len(config) > 0 || in.OutputConfig != nil {
+		out["output_config"] = config
+	}
 	if in.Temperature != nil {
 		out["temperature"] = in.Temperature
 	}
 	if in.TopP != nil {
 		out["top_p"] = in.TopP
 	}
-	if in.Stop != nil {
+	if in.StopSequences != nil {
+		out["stop_sequences"] = in.StopSequences
+	} else if in.Stop != nil {
 		if s, ok := in.Stop.(string); ok {
 			out["stop_sequences"] = []string{s}
 		} else {
