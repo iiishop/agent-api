@@ -87,6 +87,24 @@ func issueLease(db *sql.DB, w http.ResponseWriter, r *http.Request, box cipher.A
 		End int64 `json:"expires_at_ms"`
 	}{v, end.UnixMilli()})
 }
+
+func leaseStatus(status string, issued, expires, used, quota int64, held bool, now time.Time) string {
+	switch {
+	case status == "revoked":
+		return status
+	case expires <= now.UnixMilli():
+		return "expired"
+	case issued > now.UnixMilli():
+		return "scheduled"
+	case held:
+		return "unresolved"
+	case used >= quota:
+		return "exhausted"
+	default:
+		return "active"
+	}
+}
+
 func listLeases(db *sql.DB, w http.ResponseWriter, r *http.Request, box cipher.AEAD, now time.Time) {
 	rows, err := db.Query(`SELECT l.id,l.issue,l.purpose,l.models,l.quota,l.issued_at,l.expires_at,l.status,l.key_hash,l.sealed,coalesce(sum(u.units),0),
  EXISTS(SELECT 1 FROM usage_logs WHERE lease_hash=l.key_hash AND ` + unresolvedUsage + `)
@@ -105,17 +123,8 @@ func listLeases(db *sql.DB, w http.ResponseWriter, r *http.Request, box cipher.A
 			fail(w, 500)
 			return
 		}
-		switch {
-		case v.Status == "revoked":
-		case v.Expires <= now.UnixMilli():
-			v.Status = "expired"
-		case v.Issued > now.UnixMilli():
-			v.Status = "scheduled"
-		case held:
-			v.Status = "unresolved"
-		case v.Used >= v.Quota:
-			v.Status = "exhausted"
-		default:
+		v.Status = leaseStatus(v.Status, v.Issued, v.Expires, v.Used, v.Quota, held, now)
+		if v.Status == "active" {
 			if key, err := box.Open(nil, nil, sealed, hash); err == nil {
 				v.Key = string(key)
 				v.Available = true
@@ -142,7 +151,7 @@ type selector struct {
 	ID   string `json:"id,omitempty"`
 }
 
-func revoke(db *sql.DB, w http.ResponseWriter, r *http.Request) {
+func revoke(db *sql.DB, w http.ResponseWriter, r *http.Request, now func() time.Time) {
 	var in selector
 	if !decode(w, r, &in) {
 		fail(w, 400)
@@ -167,7 +176,8 @@ func revoke(db *sql.DB, w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback()
-	res, err := tx.Exec("UPDATE leases SET status='revoked',sealed=NULL WHERE "+where, value)
+	res, err := tx.Exec(`UPDATE leases SET status='revoked',sealed=NULL,
+ revoked_at=CASE WHEN status='active' THEN ? ELSE revoked_at END WHERE `+where, now().Unix(), value)
 	if err != nil {
 		fail(w, 500)
 		return
@@ -203,5 +213,5 @@ func leaseRoutes(mux *http.ServeMux, db *sql.DB, admin string, now func() time.T
 	}
 	mux.HandleFunc("POST /admin/leases", func(w http.ResponseWriter, r *http.Request) { issueLease(db, w, r, box, now) })
 	mux.HandleFunc("GET /admin/leases", func(w http.ResponseWriter, r *http.Request) { listLeases(db, w, r, box, now()) })
-	mux.HandleFunc("POST /admin/leases/revoke", func(w http.ResponseWriter, r *http.Request) { revoke(db, w, r) })
+	mux.HandleFunc("POST /admin/leases/revoke", func(w http.ResponseWriter, r *http.Request) { revoke(db, w, r, now) })
 }

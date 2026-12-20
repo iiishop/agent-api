@@ -133,7 +133,13 @@ func migrate(db *sql.DB) error {
  PRAGMA user_version=4;`); err != nil {
 			return err
 		}
-	} else if version != 4 {
+	}
+	if version >= 0 && version <= 4 {
+		if _, err := tx.Exec(`ALTER TABLE leases ADD COLUMN revoked_at INTEGER;
+ PRAGMA user_version=5;`); err != nil {
+			return err
+		}
+	} else if version != 5 {
 		return errors.New("unknown database version")
 	}
 	if _, err := tx.Exec("CREATE INDEX IF NOT EXISTS usage_reserved ON usage_logs(lease_hash,channel) WHERE " + reservedUsage); err != nil {
