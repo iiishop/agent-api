@@ -84,15 +84,16 @@ var upstreamClient = &http.Client{
 	Transport:     &http.Transport{DialContext: dialUpstream, ResponseHeaderTimeout: time.Minute, IdleConnTimeout: time.Minute},
 }
 
+func (d upstream) endpoint(path string) string {
+	base := strings.TrimRight(d.base, "/")
+	return strings.TrimSuffix(base, "/v1") + "/v1" + path
+}
+
 func (c chatRequest) forward(w http.ResponseWriter, r *http.Request, d upstream, a *attempt) {
-	base := d.base
-	if !strings.HasSuffix(base, "/v1") {
-		base += "/v1"
-	}
-	endpoint := base + "/chat/completions"
+	path := "/chat/completions"
 	anthropic := d.kind == "anthropic"
 	if anthropic {
-		endpoint = base + "/messages"
+		path = "/messages"
 		body, err := messagesRequest(c.body)
 		if err != nil {
 			a.status = "invalid_request"
@@ -101,7 +102,7 @@ func (c chatRequest) forward(w http.ResponseWriter, r *http.Request, d upstream,
 		}
 		c.body = body
 	}
-	req, err := http.NewRequestWithContext(r.Context(), "POST", endpoint, bytes.NewReader(c.body))
+	req, err := http.NewRequestWithContext(r.Context(), "POST", d.endpoint(path), bytes.NewReader(c.body))
 	if err != nil {
 		fail(w, 502)
 		return

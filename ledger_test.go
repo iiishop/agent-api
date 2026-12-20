@@ -176,7 +176,11 @@ func TestAnthropicCache(t *testing.T) {
 	if json.Unmarshal([]byte(invoke(t, h, "/admin/leases", "admin", `{"name":"next","purpose":"test","quota":10}`, 201)), &next) != nil {
 		t.Fatal("invalid key")
 	}
-	invoke(t, h, chatPath, next.Key, prompt, 200)
+	body := invoke(t, h, chatPath, next.Key, prompt, 200)
+	var response struct{ Usage meter }
+	if json.Unmarshal([]byte(body), &response) != nil || response.Usage.Total != 3 {
+		t.Fatal("response total must count only input and output")
+	}
 	for _, id := range []string{leases[0].ID, next.ID} {
 		for _, group := range []string{"model", "day"} {
 			data := invoke(t, h, "/admin/usage?group="+group+"&key_id="+id, "admin", "", 200)

@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Icon, Refresh } from './Icon'
-import { timestamp, statusText } from './Leases'
+import { timestamp, statusText, quotaPercent } from './Leases'
 import { endTime, useAudit, type AuditLease, type AuditReport } from './useAudit'
 import { initialView, fmt, gap, labels, values } from './auditData'
 import { focusEntry, type Entry, type Source } from './useDetail'
@@ -9,7 +9,7 @@ import { Note } from './AuditTable'
 
 function Facts({ lease: l }: { lease: AuditLease }) {
   const end = endTime(l)
-  const percent = (100 * l.used_tokens) / l.quota
+  const { percent, label } = quotaPercent(l.used_tokens, l.quota)
   return (
     <section className="panel">
       <div className="facts">
@@ -51,10 +51,10 @@ function Facts({ lease: l }: { lease: AuditLease }) {
             <span>
               <b>{fmt(l.used_tokens)}</b> / {fmt(l.quota)}
             </span>
-            <small>{Math.round(percent)}%</small>
+            <small>{label}%</small>
           </div>
           <div className={percent >= 90 ? 'meter hot' : 'meter'}>
-            <div style={{ width: Math.min(percent, 100) + '%' }} />
+            <div style={{ width: percent + '%' }} />
           </div>
         </div>
       </div>

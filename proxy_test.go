@@ -306,3 +306,17 @@ func TestProxyMultipleTools(t *testing.T) {
 		}
 	}
 }
+
+func TestUpstreamEndpoint(t *testing.T) {
+	for _, prefix := range []string{"", "/gateway/team"} {
+		for _, suffix := range []string{"", "/", "/v1", "/v1/"} {
+			base := "https://example.invalid" + prefix
+			d := upstream{base: base + suffix}
+			for _, path := range []string{"/models", "/messages", "/chat/completions"} {
+				if got := d.endpoint(path); got != base+"/v1"+path {
+					t.Errorf("%s + %s: %s", d.base, path, got)
+				}
+			}
+		}
+	}
+}

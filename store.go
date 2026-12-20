@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -78,32 +79,12 @@ func openStore(path string) (*sql.DB, error) {
 	return db, nil
 }
 
-// The original schema has no user_version. Serialize inspection and DDL
-// with startup in other processes, and keep existing channel rows inert.
-func migrate(db *sql.DB) error {
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err := tx.Exec(schema); err != nil {
-		return err
-	}
-
-	var version int
-	if err := tx.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
-		return err
-	}
-	if version == 0 {
-		if _, err := tx.Exec(`ALTER TABLE channels ADD COLUMN type TEXT NOT NULL DEFAULT 'openai';
+// Entry n upgrades version n to n+1. All steps commit together.
+var migrations = []string{
+	`ALTER TABLE channels ADD COLUMN type TEXT NOT NULL DEFAULT 'openai';
  ALTER TABLE channels ADD COLUMN base_url TEXT NOT NULL DEFAULT '';
- ALTER TABLE channels ADD COLUMN api_key TEXT NOT NULL DEFAULT '';
- PRAGMA user_version=1;`); err != nil {
-			return err
-		}
-	}
-	if version <= 1 && version >= 0 {
-		_, err = tx.Exec(`ALTER TABLE channels ADD COLUMN quota INTEGER CHECK(quota>=0);
+ ALTER TABLE channels ADD COLUMN api_key TEXT NOT NULL DEFAULT '';`,
+	`ALTER TABLE channels ADD COLUMN quota INTEGER CHECK(quota>=0);
  ALTER TABLE leases ADD COLUMN id TEXT;
  ALTER TABLE leases ADD COLUMN purpose TEXT NOT NULL DEFAULT '';
  ALTER TABLE leases ADD COLUMN sealed BLOB;
@@ -116,31 +97,39 @@ func migrate(db *sql.DB) error {
  ALTER TABLE usage_logs ADD COLUMN cache_read_tokens INTEGER NOT NULL DEFAULT 0;
  ALTER TABLE usage_logs ADD COLUMN cache_write_tokens INTEGER NOT NULL DEFAULT 0;
  CREATE INDEX usage_key ON usage_logs(lease_hash);
- CREATE INDEX usage_channel ON usage_logs(channel);
- PRAGMA user_version=2;`)
-		if err != nil {
-			return err
-		}
+ CREATE INDEX usage_channel ON usage_logs(channel);`,
+	`ALTER TABLE channels ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0 CHECK(deleted IN (0,1) AND (deleted=0 OR disabled=1));`,
+	`ALTER TABLE channels ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;`,
+	`ALTER TABLE leases ADD COLUMN revoked_at INTEGER;`,
+}
+
+// The original schema has no user_version. Serialize inspection and DDL
+// with startup in other processes, and keep existing channel rows inert.
+func migrate(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
 	}
-	if version >= 0 && version <= 2 {
-		if _, err := tx.Exec(`ALTER TABLE channels ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0 CHECK(deleted IN (0,1) AND (deleted=0 OR disabled=1));
- PRAGMA user_version=3;`); err != nil {
-			return err
-		}
+	defer tx.Rollback()
+	var version int
+	if err := tx.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		return err
 	}
-	if version >= 0 && version <= 3 {
-		if _, err := tx.Exec(`ALTER TABLE channels ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;
- PRAGMA user_version=4;`); err != nil {
-			return err
-		}
-	}
-	if version >= 0 && version <= 4 {
-		if _, err := tx.Exec(`ALTER TABLE leases ADD COLUMN revoked_at INTEGER;
- PRAGMA user_version=5;`); err != nil {
-			return err
-		}
-	} else if version != 5 {
+	if version < 0 || version > len(migrations) {
 		return errors.New("unknown database version")
+	}
+	if _, err := tx.Exec(schema); err != nil {
+		return err
+	}
+	for i := version; i < len(migrations); i++ {
+		if _, err := tx.Exec(migrations[i]); err != nil {
+			return fmt.Errorf("migration to v%d: %w", i+1, err)
+		}
+	}
+	if version < len(migrations) {
+		if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version=%d", len(migrations))); err != nil {
+			return err
+		}
 	}
 	if _, err := tx.Exec("CREATE INDEX IF NOT EXISTS usage_reserved ON usage_logs(lease_hash,channel) WHERE " + reservedUsage); err != nil {
 		return err
