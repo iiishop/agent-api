@@ -36,6 +36,7 @@ it('distinguishes retained, replaced and explicitly cleared upstream credentials
   expect(payload).not.toHaveProperty('api_key')
   expect(payload).not.toHaveProperty('disabled')
   expect(payload.quota).toBe(0)
+  expect(payload.revision).toBe(1)
   fill('base_url', 'https://example.invalid')
   submit()
   screen.getByRole('alert')
@@ -78,6 +79,8 @@ it('explains retained usage on reimport and distinguishes loop errors without ec
   screen.getByText(/历史累计用量/)
   expect(describeError(new AdminError(400, 'self_url'), 'channels')).toContain('地址')
   expect(describeError(new AdminError(400, 'self_key'), 'channels')).toContain('Key')
+  expect(describeError(new AdminError(409, 'channel_changed'), 'channels/update')).toContain('重新打开确认')
+  expect(describeError(new AdminError(409), 'channels')).toContain('名称已存在')
   expect(describeError(new AdminError(400, 'secret'), 'channels')).not.toContain('secret')
 })
 

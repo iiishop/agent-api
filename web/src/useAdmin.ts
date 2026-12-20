@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { admin, AdminError, channelTarget, currentLease, type Action, type Channel, type Lease } from './admin'
+import { admin, AdminError, channelTarget, currentLease, describeError, type Action, type Channel, type Lease } from './admin'
 
 interface Snapshot {
   leases: Lease[]
@@ -18,6 +18,7 @@ function withoutKeys(data: Snapshot) {
 
 function applyResult(data: Snapshot, path: Action, body: object, result: unknown): Snapshot {
   const name = 'name' in body ? body.name : undefined
+  const matches = (row: Channel) => row.name === name && 'revision' in body && row.revision === body.revision
   switch (path) {
     case 'leases':
       return { ...data, leases: [currentLease(result as Lease), ...data.leases] }
@@ -26,20 +27,22 @@ function applyResult(data: Snapshot, path: Action, body: object, result: unknown
     case 'settings':
       return { ...data, limit: (result as { global_limit: number | null }).global_limit }
     case 'channels/delete':
-      return { ...data, channels: data.channels.filter(row => row.name !== name) }
+      return { ...data, channels: data.channels.filter(row => !matches(row)) }
     case 'channels':
+      return data.channels.some(row => row.name === name) ? data : { ...data, channels: [...data.channels, result as Channel] }
     case 'channels/update':
-      return { ...data, channels: [...data.channels.filter(row => row.name !== name), result as Channel] }
+      return { ...data, channels: data.channels.map(row => matches(row) ? result as Channel : row) }
     case 'channels/enable':
     case 'channels/disable':
       return { ...data, channels: data.channels.map(row =>
-        row.name === name ? { ...row, disabled: path === 'channels/disable' } : row) }
+        matches(row) ? { ...row, disabled: path === 'channels/disable' } : row) }
     default: return data
   }
 }
 
 export function useAdmin(token: string, invalidate: () => void, hideKeys = false) {
   const [data, setData] = useState<Snapshot>()
+  const [channelNotice, setChannelNotice] = useState('')
   const [failed, setFailed] = useState(false)
   const [loading, setLoading] = useState(false)
   const writes = useRef(new Map<string, { controller: AbortController, path: Action, target?: string }>())
@@ -81,7 +84,7 @@ export function useAdmin(token: string, invalidate: () => void, hideKeys = false
       ])
       if (signal.aborted) return
       if (!Array.isArray(leases) || !Array.isArray(channels)) throw new Error()
-      // A probe can outlive its row across tabs. Retire it before publishing
+      // A channel action can outlive its row across tabs. Retire it before publishing
       // the new list so even a transport that ignores abort cannot report back.
       const active = writes.current
       for (const [key, write] of active) {
@@ -152,9 +155,19 @@ export function useAdmin(token: string, invalidate: () => void, hideKeys = false
     read.current?.abort()
     setLoading(false)
     const controller = new AbortController()
-    const probing = path === 'channels/probe' && 'name' in body
-      ? data?.channels.find(row => row.name === body.name) : undefined
-    active.set(key, { controller, path, target: probing && channelTarget(probing) })
+    let target: string | undefined
+    if (path.startsWith('channels/')) {
+      if (!('name' in body) || typeof body.name !== 'string' ||
+          !('revision' in body) || typeof body.revision !== 'number' ||
+          !Number.isSafeInteger(body.revision) || body.revision <= 0) {
+        failure(new AdminError(409, 'channel_changed'))
+        void refresh()
+        return
+      }
+      target = channelTarget({ name: body.name, revision: body.revision })
+    }
+    if (path.startsWith('channels')) setChannelNotice('')
+    active.set(key, { controller, path, target })
     setPending(new Map(active))
     try {
       const result = await admin<unknown>(token, controller.signal, path, body)
@@ -164,15 +177,22 @@ export function useAdmin(token: string, invalidate: () => void, hideKeys = false
       success(path === 'leases' ? currentLease(result as Lease) : undefined)
     } catch (error) {
       if (controller.signal.aborted || denied(error)) return
-      failure(error)
+      if (target && error instanceof AdminError && (error.status === 404 || error.code === 'channel_changed')) {
+        read.current?.abort()
+        setChannelNotice(('name' in body ? body.name + ' · ' : '') + describeError(error, path))
+        // Remove only the rejected revision, even if the follow-up read fails.
+        setData(previous => previous && applyResult(previous, 'channels/delete', body, undefined))
+      } else {
+        failure(error)
+      }
     } finally {
       if (!controller.signal.aborted) {
         active.delete(key)
         setPending(new Map(active))
-        if (!active.size) void refresh()
+        if (target || !active.size) void refresh()
       }
     }
   }
   const channelAction = (name: string) => pending.get('channel:' + name)?.path
-  return { data, loading, failed, channelAction, writing: pending.size > 0, refresh, mutate }
+  return { data, loading, failed, channelNotice, channelAction, writing: pending.size > 0, refresh, mutate }
 }

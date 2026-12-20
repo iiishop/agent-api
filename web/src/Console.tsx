@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Icon, Refresh } from './Icon'
-import { type Action, channelTarget, describeError } from './admin'
+import { type Action, type Channel, channelTarget, describeError } from './admin'
 import { useAdmin } from './useAdmin'
 import { type Edit, Editor, editTitle, Panel } from './Forms'
 import { Copy, LeaseList, timestamp } from './Leases'
@@ -10,7 +10,7 @@ type Modal =
   | Edit
   | { kind: 'created'; id: string }
   | { kind: 'revoke'; id: string }
-  | { kind: 'delete'; name: string }
+  | { kind: 'delete'; channel: Channel }
 
 export function Console({
   token,
@@ -26,7 +26,7 @@ export function Console({
   checkHealth: () => void
 }) {
   const [audit, setAudit] = useState(false)
-  const { data, loading, failed, writing, channelAction, refresh, mutate } = useAdmin(
+  const { data, loading, failed, writing, channelNotice, channelAction, refresh, mutate } = useAdmin(
     token,
     invalidate,
     channels || audit,
@@ -128,6 +128,18 @@ export function Console({
   function renderModal() {
     if (!modal || !data) return
     const props = { close, busy: writing }
+    const target = 'channel' in modal ? modal.channel : undefined
+    if (target && !data.channels.some((row) => channelTarget(row) === channelTarget(target))) {
+      return (
+        <Panel title="渠道已变更" sheet={false} {...props}>
+          {stale}
+          <p role="alert">{target.name} 的配置已更改或移除，请重新打开确认。</p>
+          <div className="foot">
+            <button onClick={close}>返回列表</button>
+          </div>
+        </Panel>
+      )
+    }
     if (modal.kind === 'created') {
       return (
         <Panel title="Key 已创建" {...props}>
@@ -160,8 +172,7 @@ export function Console({
       )
     }
     if (modal.kind === 'revoke' || modal.kind === 'delete') {
-      const channel =
-        modal.kind === 'delete' ? data.channels.find((row) => row.name === modal.name) : undefined
+      const channel = modal.kind === 'delete' ? modal.channel : undefined
       return (
         <Panel sheet={false} title={modal.kind === 'delete' ? '删除渠道' : '撤销 Key'} {...props}>
           {stale}
@@ -191,7 +202,7 @@ export function Console({
               disabled={disabled || (!lease && !channel)}
               onClick={() =>
                 channel
-                  ? run('channels/delete', { name: channel.name })
+                  ? run('channels/delete', { name: channel.name, revision: channel.revision })
                   : run('leases/revoke', { id: lease?.id })
               }
             >
@@ -201,13 +212,7 @@ export function Console({
         </Panel>
       )
     }
-    const conflict =
-      modal.kind === 'settings'
-        ? data.limit !== modal.limit
-        : modal.kind === 'channels' &&
-          modal.channel &&
-          JSON.stringify(modal.channel) !==
-            JSON.stringify(data.channels.find((row) => row.name === modal.channel?.name))
+    const conflict = modal.kind === 'settings' && data.limit !== modal.limit
     return (
       <Panel title={editTitle(modal)} {...props}>
         {stale}
@@ -215,7 +220,7 @@ export function Console({
           edit={modal}
           error={conflict ? '配置已更改，请关闭后重新打开。' : error}
           save={run}
-          blocked={failed || !!conflict}
+          blocked={failed || conflict}
           {...props}
         />
       </Panel>
@@ -252,6 +257,11 @@ export function Console({
         </div>
       </div>
       {!modal && stale}
+      {channels && !modal && channelNotice && (
+        <p role="alert" className="notice warn">
+          {channelNotice}
+        </p>
+      )}
       {!modal && error && <p role="alert">{error}</p>}
       {message && (
         <p className="notice" role="status">
@@ -289,7 +299,7 @@ export function Console({
             disabled={failed}
             mutate={mutate}
             edit={(channel) => open({ kind: 'channels', channel })}
-            remove={(name) => open({ kind: 'delete', name })}
+            remove={(channel) => open({ kind: 'delete', channel })}
           />
         </div>
       ) : (

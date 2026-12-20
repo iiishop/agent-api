@@ -114,9 +114,19 @@ it.each([200, 502])('keeps a probe locked across navigation and releases it on %
     if (path === '/admin/leases?all=true') return Response.json([])
     if (path === '/admin/channels')
       return Response.json([
-        { name: 'demo', revision: 1, models: ['alpha'], type: 'ollama', base_url: 'http://localhost:11434', disabled },
+        {
+          name: 'demo',
+          revision: 1,
+          models: ['alpha'],
+          type: 'ollama',
+          base_url: 'http://localhost:11434',
+          disabled,
+        },
       ])
-    if (init.method === 'POST') writes.push(path)
+    if (init.method === 'POST') {
+      writes.push(path)
+      expect(JSON.parse(String(init.body))).toEqual({ name: 'demo', revision: 1 })
+    }
     if (path.endsWith('/probe'))
       return new Promise<Response>((resolve) => {
         finish = resolve
@@ -200,11 +210,20 @@ it('reserves both copy targets while returning from history and labels the copie
 it.each(['removed', 'late success', 'late failure', 'replaced'])(
   'discards a previous channel probe after same-name reimport (%s)',
   async (scenario) => {
-    const channel = { name: 'demo', type: 'ollama', base_url: 'http://localhost:11434', models: ['a'], revision: 1 }
+    const channel = {
+      name: 'demo',
+      type: 'ollama',
+      base_url: 'http://localhost:11434',
+      models: ['a'],
+      revision: 1,
+    }
     let rows = [channel]
     let finish!: (response: Response) => void
     vi.stubGlobal('fetch', async (path: string) => {
-      if (path.endsWith('/probe')) return new Promise<Response>((resolve) => { finish = resolve })
+      if (path.endsWith('/probe'))
+        return new Promise<Response>((resolve) => {
+          finish = resolve
+        })
       if (path === '/admin/channels') return Response.json(rows)
       if (path === '/admin/leases?all=true') return Response.json([])
       return Response.json({ status: 'ok', global_limit: null })
@@ -217,18 +236,26 @@ it.each(['removed', 'late success', 'late failure', 'replaced'])(
     await screen.findByText('demo')
     click('测活 · demo')
     if (!scenario.startsWith('late')) {
-      await act(async () => { finish(Response.json({})) })
+      await act(async () => {
+        finish(Response.json({}))
+      })
       click('API Key')
-      await act(async () => { click('上游渠道') })
+      await act(async () => {
+        click('上游渠道')
+      })
       screen.getByText(/可达 · 耗时/)
     }
     if (scenario !== 'replaced') {
       rows = []
-      await act(async () => { click('刷新') })
+      await act(async () => {
+        click('刷新')
+      })
       screen.getByText(/尚未配置渠道/)
     }
     rows = [{ ...channel, revision: scenario === 'replaced' ? 2 : 1 }]
-    await act(async () => { click('刷新') })
+    await act(async () => {
+      click('刷新')
+    })
     if (scenario.startsWith('late')) {
       const stale = finish
       click('测活 · demo')
@@ -238,7 +265,9 @@ it.each(['removed', 'late success', 'late failure', 'replaced'])(
       })
       screen.getByText('未测活')
       screen.getByText('检测')
-      await act(async () => { finish(Response.json({}, { status: 502 })) })
+      await act(async () => {
+        finish(Response.json({}, { status: 502 }))
+      })
       screen.getByText(/测活失败/)
       return
     }
@@ -246,3 +275,63 @@ it.each(['removed', 'late success', 'late failure', 'replaced'])(
     expect((screen.getByRole('button', { name: '测活 · demo' }) as HTMLButtonElement).disabled).toBe(false)
   },
 )
+
+it.each([
+  ['编辑', 'refresh'],
+  ['删除', 'refresh'],
+  ['编辑', '409'],
+  ['删除', '409'],
+  ['删除', '404'],
+])('retires the open %s dialog on %s without replay', async (action, mode) => {
+  let revision = 1
+  const posts: string[] = []
+  vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
+    if (init.method === 'POST') {
+      posts.push(path)
+      expect(JSON.parse(String(init.body))).toMatchObject({ name: 'demo', revision: 1 })
+      return Response.json(
+        { error: mode === '409' ? 'channel_changed' : 'Not Found' },
+        { status: Number(mode) },
+      )
+    }
+    if (path === '/admin/channels' && revision > 1 && mode === '404') return Response.json([])
+    if (path === '/admin/channels')
+      return Response.json([
+        { name: 'demo', revision, models: ['alpha'], type: 'ollama', base_url: 'http://localhost:11434' },
+      ])
+    if (path === '/admin/leases?all=true') return Response.json([])
+    return Response.json({ status: 'ok', global_limit: null })
+  })
+  const dialog = HTMLDialogElement.prototype
+  dialog.showModal = function () { this.open = true }
+  dialog.close = function () { this.open = false }
+  try {
+    render(<App />)
+    const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }))
+    click('上游渠道')
+    fireEvent.change(screen.getByLabelText('管理员令牌'), { target: { value: 'synthetic' } })
+    click('授权管理')
+    await screen.findByText('demo')
+    click(action + ' · demo')
+    const field = document.querySelector<HTMLInputElement>('[name=api_key]')
+    if (action === '编辑') fireEvent.change(field!, { target: { value: 'synthetic' } })
+    revision++
+    await act(async () => {
+      if (mode === 'refresh') fireEvent.focus(window)
+      else click(action === '删除' ? '确认删除' : '保存')
+    })
+    screen.getByText(/请重新打开确认/)
+    expect(document.querySelector('[name=api_key]')).toBeNull()
+    expect(screen.queryByRole('button', { name: /确认删除|保存/ })).toBeNull()
+    expect(posts).toEqual(
+      mode === 'refresh' ? [] : ['/admin/channels/' + (action === '删除' ? 'delete' : 'update')],
+    )
+    click('返回列表')
+    if (mode === '404') screen.getByText(/尚未配置渠道/)
+    else screen.getByRole('button', { name: '编辑 · demo' })
+  } finally {
+    cleanup()
+    Reflect.deleteProperty(dialog, 'showModal')
+    Reflect.deleteProperty(dialog, 'close')
+  }
+})

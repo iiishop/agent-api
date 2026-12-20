@@ -24,7 +24,7 @@ export interface Channel {
   disabled: boolean
 }
 
-export function channelTarget(row: Channel) {
+export function channelTarget(row: Pick<Channel, 'name' | 'revision'>) {
   return JSON.stringify([row.name, row.revision])
 }
 
@@ -46,7 +46,7 @@ export async function admin<T>(token: string, signal: AbortSignal,
     body: JSON.stringify(body),
   })
   if (!response.ok) {
-    const detail = response.status === 400 ? await response.json().catch(() => null) : null
+    const detail = [400, 409].includes(response.status) ? await response.json().catch(() => null) : null
     throw new AdminError(response.status, detail?.error)
   }
   return response.json()
@@ -66,6 +66,7 @@ export function currentLease(row: Lease, now = Date.now()): Lease {
 export function describeError(error: unknown, path: Action) {
   if (!(error instanceof AdminError)) return '无法确认操作结果，请检查连接并刷新核对。'
   switch (error.code) {
+    case 'channel_changed': return '渠道配置已更改，请重新打开确认。'
     case 'self_url': return '已阻止回环，请将 Base URL 换成上游地址，不能使用本机网关地址。'
     case 'self_key': return '已阻止回环，上游 Key 不能使用本机签发的 Key 或管理员令牌。'
     case 'api_key_required': return '修改地址须重填或清除上游 Key。'

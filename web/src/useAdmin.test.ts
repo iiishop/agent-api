@@ -79,18 +79,18 @@ it('removes a deleted channel even when pre-delete reads finish late and reload 
   const { result, pending } = start()
   await act(async () => {
     pending[0](Response.json([]))
-    pending[1](Response.json([{ name: 'sample' }]))
+    pending[1](Response.json([{ name: 'sample', revision: 1 }]))
     pending[2](Response.json({ global_limit: null }))
   })
   expect(result.current.data?.channels).toHaveLength(1)
   await act(async () => {
     void result.current.refresh()
-    void result.current.mutate('channels/delete', { name: 'sample' }, vi.fn(), vi.fn())
+    void result.current.mutate('channels/delete', { name: 'sample', revision: 1 }, vi.fn(), vi.fn())
     pending[6](Response.json({ status: 'ok' }))
   })
   await act(async () => {
     pending[3](Response.json([]))
-    pending[4](Response.json([{ name: 'sample' }]))
+    pending[4](Response.json([{ name: 'sample', revision: 1 }]))
     pending[5](Response.json({ global_limit: null }))
     pending[7](new Response(null, { status: 503 }))
   })
@@ -102,7 +102,7 @@ it('does not infer unlimited quota from an unreadable setting or discard loaded 
   const { result, pending } = start()
   await act(async () => {
     pending[0](Response.json([]))
-    pending[1](Response.json([{ name: 'sample' }]))
+    pending[1](Response.json([{ name: 'sample', revision: 1 }]))
     pending[2](new Response(null, { status: 503 }))
   })
   expect(result.current.data?.limit).toBeUndefined()
@@ -170,6 +170,7 @@ it('does not reintroduce credentials when a pending write completes after leavin
   const lease = { id: 'test', status: 'active', key_available: true, key: 'sample', expires_at: Math.floor(Date.now() / 1000) + 60 }
   vi.stubGlobal('fetch', async (path: string, options: RequestInit) => {
     if (options.method === 'POST') return new Promise<Response>(resolve => { finish = resolve })
+    if (path.endsWith('/channels')) return Response.json([{ name: 'test', revision: 1 }])
     if (path.includes('leases')) return Response.json([lease])
     return Response.json(path.endsWith('settings') ? { global_limit: null } : [])
   })
@@ -177,8 +178,43 @@ it('does not reintroduce credentials when a pending write completes after leavin
     { initialProps: false })
   await act(async () => {})
   expect(result.current.data?.leases[0].key).toBe('sample')
-  act(() => { void result.current.mutate('channels/probe', { name: 'test' }, vi.fn(), vi.fn()) })
+  act(() => { void result.current.mutate('channels/probe', { name: 'test', revision: 1 }, vi.fn(), vi.fn()) })
   rerender(true)
   await act(async () => { finish(Response.json({ status: 'ok' })) })
   expect(result.current.data?.leases[0].key).toBeUndefined()
+})
+
+it.each([
+  'channels/update',
+  'channels/delete',
+  'channels/disable',
+  'channels/enable',
+  'channels/probe',
+] as const)('ignores old %s callbacks and local changes after a newer snapshot', async (path) => {
+  const { result, pending } = start()
+  const snapshot = async (i: number, revision: number) =>
+    act(async () => {
+      pending[i](Response.json([]))
+      pending[i + 1](Response.json([{ name: 'demo', revision, disabled: false }]))
+      pending[i + 2](Response.json({ global_limit: null }))
+    })
+  await snapshot(0, 1)
+  const done = vi.fn()
+  for (const [i, status] of [200, 409].entries()) {
+    const offset = pending.length
+    act(() => {
+      void result.current.mutate(path, { name: 'demo', revision: i + 1 }, done, done)
+    })
+    act(() => {
+      void result.current.refresh()
+    })
+    await snapshot(offset + 1, i + 2)
+    await act(async () => {
+      pending[offset](Response.json({ name: 'demo', revision: i + 1 }, { status }))
+    })
+    expect(done).not.toHaveBeenCalled()
+    expect(result.current.data?.channels).toEqual([{ name: 'demo', revision: i + 2, disabled: false }])
+    expect(result.current.writing).toBe(false)
+    expect(result.current.channelNotice).toBe('')
+  }
 })

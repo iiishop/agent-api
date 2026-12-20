@@ -199,7 +199,8 @@ export function Editor({
       return setInvalid('修改地址须重新填写上游 Key，或勾选清除已保存的上游 Key。')
     }
     save(channel ? 'channels/update' : 'channels', {
-      name,
+      name: channel?.name ?? name,
+      ...(channel && { revision: channel.revision }),
       models,
       base_url,
       type: field('type'),

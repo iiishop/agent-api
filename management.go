@@ -65,6 +65,32 @@ func channelURLError(r *http.Request, base string) string {
 	return ""
 }
 
+// Zero means omitted for legacy CLI actions. An explicit null or zero is invalid.
+type channelRevision int64
+
+func (v *channelRevision) UnmarshalJSON(raw []byte) error {
+	n, err := strconv.ParseInt(string(raw), 10, 64)
+	if err != nil || n <= 0 {
+		return strconv.ErrSyntax
+	}
+	*v = channelRevision(n)
+	return nil
+}
+
+func checkChannel(w http.ResponseWriter, err error, current, expected channelRevision) bool {
+	switch {
+	case err == sql.ErrNoRows:
+		fail(w, 404)
+	case err != nil:
+		fail(w, 500)
+	case expected != 0 && expected != current:
+		reply(w, 409, map[string]string{"error": "channel_changed"})
+	default:
+		return true
+	}
+	return false
+}
+
 func channelActions(mux *http.ServeMux, db *sql.DB) {
 	mux.HandleFunc("GET /admin/settings", func(w http.ResponseWriter, r *http.Request) {
 		var limit *int64
@@ -91,38 +117,44 @@ func channelActions(mux *http.ServeMux, db *sql.DB) {
 	})
 	mux.HandleFunc("POST /admin/channels/{action}", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
-			Name string `json:"name"`
+			Name     string          `json:"name"`
+			Revision channelRevision `json:"revision"`
 		}
-		if !decode(w, r, &in) || !valid(in.Name) {
+		action := r.PathValue("action")
+		if !decode(w, r, &in) || !valid(in.Name) || (action == "delete" && in.Revision == 0) {
 			fail(w, 400)
 			return
 		}
-		action := r.PathValue("action")
+		var current channelRevision
 		switch action {
 		case "disable", "enable", "delete":
-			// Keep the FK target for settled and in-flight usage, but erase configuration.
-			query := "UPDATE channels SET disabled=? WHERE name=? AND deleted=0"
-			if action == "delete" {
-				query = "UPDATE channels SET disabled=?,deleted=1,api_key='',base_url='',models='[]',quota=NULL WHERE name=? AND deleted=0"
-			}
-			res, err := db.Exec(query, action != "enable", in.Name)
+			tx, err := db.Begin()
 			if err != nil {
 				fail(w, 500)
 				return
 			}
-			if n, _ := res.RowsAffected(); n == 0 {
-				fail(w, 404)
+			defer tx.Rollback()
+			err = tx.QueryRow("SELECT revision FROM channels WHERE name=? AND deleted=0", in.Name).Scan(&current)
+			if !checkChannel(w, err, current, in.Revision) {
+				return
+			}
+			// Keep the FK target for settled and in-flight usage, but erase configuration.
+			query := "UPDATE channels SET disabled=?"
+			if action == "delete" {
+				query += ",deleted=1,api_key='',base_url='',models='[]',quota=NULL"
+			}
+			err = tx.QueryRow(query+" WHERE name=? AND revision=? AND deleted=0 RETURNING revision", action != "enable", in.Name, current).Scan(&current)
+			if !checkChannel(w, err, current, in.Revision) {
+				return
+			}
+			if tx.Commit() != nil {
+				fail(w, 500)
 				return
 			}
 		case "probe":
 			var d upstream
-			err := db.QueryRow("SELECT type,base_url,api_key FROM channels WHERE name=? AND deleted=0", in.Name).Scan(&d.kind, &d.base, &d.key)
-			if err == sql.ErrNoRows {
-				fail(w, 404)
-				return
-			}
-			if err != nil {
-				fail(w, 500)
+			err := db.QueryRow("SELECT revision,type,base_url,api_key FROM channels WHERE name=? AND deleted=0", in.Name).Scan(&current, &d.kind, &d.base, &d.key)
+			if !checkChannel(w, err, current, in.Revision) {
 				return
 			}
 			if d.base == "" || selfURL(r, d.base) {
@@ -157,6 +189,7 @@ func channelActions(mux *http.ServeMux, db *sql.DB) {
 
 // Raw fields distinguish omission (retain the stored value) from null (clear).
 type channelChange struct {
+	Revision channelRevision `json:"revision"`
 	Name     string          `json:"name"`
 	Kind     *string         `json:"type"`
 	BaseURL  *string         `json:"base_url"`
@@ -169,7 +202,7 @@ type channelChange struct {
 func saveChannel(db *sql.DB, admin string, update bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var in channelChange
-		if !decode(w, r, &in) || !valid(in.Name) {
+		if !decode(w, r, &in) || !valid(in.Name) || update != (in.Revision != 0) {
 			fail(w, 400)
 			return
 		}
@@ -199,12 +232,12 @@ func saveChannel(db *sql.DB, admin string, update bool) http.HandlerFunc {
 		c.Name = in.Name
 		if update {
 			var models []byte
-			err = tx.QueryRow("SELECT models,disabled,type,base_url,api_key,quota FROM channels WHERE name=? AND deleted=0", in.Name).Scan(&models, &c.Disabled, &c.Kind, &c.BaseURL, &c.APIKey, &c.Quota)
-			if err == sql.ErrNoRows {
-				fail(w, 404)
+			var current channelRevision
+			err = tx.QueryRow("SELECT revision,models,disabled,type,base_url,api_key,quota FROM channels WHERE name=? AND deleted=0", in.Name).Scan(&current, &models, &c.Disabled, &c.Kind, &c.BaseURL, &c.APIKey, &c.Quota)
+			if !checkChannel(w, err, current, in.Revision) {
 				return
 			}
-			if err != nil || json.Unmarshal(models, &c.Models) != nil {
+			if json.Unmarshal(models, &c.Models) != nil {
 				fail(w, 500)
 				return
 			}
@@ -252,16 +285,18 @@ func saveChannel(db *sql.DB, admin string, update bool) http.HandlerFunc {
 			return
 		}
 		ids, _ := json.Marshal(c.Models)
+		args := []any{string(ids), c.Disabled, c.Kind, c.BaseURL, c.APIKey, c.Quota, c.Name}
 		status := 201
 		query := `INSERT INTO channels(models,disabled,type,base_url,api_key,quota,name) VALUES(?,?,?,?,?,?,?)
  ON CONFLICT(name) DO UPDATE SET models=excluded.models,disabled=excluded.disabled,type=excluded.type,
  base_url=excluded.base_url,api_key=excluded.api_key,quota=excluded.quota,deleted=0,revision=channels.revision+1 WHERE channels.deleted=1`
 		if update {
 			status = 200
-			query = "UPDATE channels SET models=?,disabled=?,type=?,base_url=?,api_key=?,quota=?,revision=revision+1 WHERE name=? AND deleted=0"
+			query = "UPDATE channels SET models=?,disabled=?,type=?,base_url=?,api_key=?,quota=?,revision=revision+1 WHERE name=? AND deleted=0 AND revision=?"
+			args = append(args, in.Revision)
 		}
 		var revision int64
-		err = tx.QueryRow(query+" RETURNING revision", string(ids), c.Disabled, c.Kind, c.BaseURL, c.APIKey, c.Quota, c.Name).Scan(&revision)
+		err = tx.QueryRow(query+" RETURNING revision", args...).Scan(&revision)
 		if err == sql.ErrNoRows {
 			fail(w, 409)
 			return

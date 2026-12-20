@@ -14,7 +14,7 @@ type Actions = {
   channelAction: ReturnType<typeof useAdmin>['channelAction']
   disabled: boolean
   edit: (channel: Channel) => void
-  remove: (name: string) => void
+  remove: (channel: Channel) => void
   mutate: ReturnType<typeof useAdmin>['mutate']
 }
 
@@ -47,7 +47,7 @@ function ChannelRow({
     setFeedback('')
     void mutate(
       path,
-      { name: row.name },
+      { name: row.name, revision: row.revision },
       () => {
         if (test) report('可达 · 耗时 ' + Math.round(performance.now() - started) + ' ms')
         setFeedback(test ? '可达' : row.disabled ? '已启用' : '已禁用')
@@ -118,7 +118,7 @@ function ChannelRow({
           className="link danger"
           disabled={locked}
           aria-label={'删除 · ' + row.name}
-          onClick={() => remove(row.name)}
+          onClick={() => remove(row)}
         >
           <Icon name="trash" />
           <span>删除</span>
