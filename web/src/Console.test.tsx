@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { App } from './App'
 
@@ -102,4 +102,49 @@ it('locks stale actions, recovers, and checks for external revocation before cop
   screen.getByText('待对账')
   screen.getByText('test-active')
   expect(screen.queryByRole('button', { name: /撤销|删除|复制/ })).toBeNull()
+})
+
+it.each([200, 502])('keeps a probe locked across navigation and releases it on %i', async (status) => {
+  let finish!: (response: Response) => void
+  let disabled = false
+  const writes: string[] = []
+  vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
+    if (path === '/healthz') return Response.json({ status: 'ok' })
+    if (path === '/admin/settings') return Response.json({ global_limit: null })
+    if (path === '/admin/leases?all=true') return Response.json([])
+    if (path === '/admin/channels')
+      return Response.json([
+        { name: 'demo', models: ['alpha'], type: 'ollama', base_url: 'http://localhost:11434', disabled },
+      ])
+    if (init.method === 'POST') writes.push(path)
+    if (path.endsWith('/probe'))
+      return new Promise<Response>((resolve) => {
+        finish = resolve
+      })
+    disabled = path.endsWith('/disable')
+    return Response.json({ status: 'ok' })
+  })
+  render(<App />)
+  const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }))
+  click('上游渠道')
+  fireEvent.change(screen.getByLabelText('管理员令牌'), { target: { value: 'synthetic' } })
+  click('授权管理')
+  await screen.findByText('demo')
+  click('测活 · demo')
+  click('API Key')
+  click('上游渠道')
+  click('禁用 · demo')
+  expect(writes).toEqual(['/admin/channels/probe'])
+  const controls = () => [...document.querySelectorAll<HTMLButtonElement>('article button')]
+  expect(controls().filter((button) => button.disabled)).toHaveLength(4)
+  await act(async () => {
+    finish(Response.json({}, { status }))
+  })
+  expect(controls().filter((button) => button.disabled)).toHaveLength(0)
+  screen.getByText(status === 200 ? /可达 · 耗时/ : /测活失败/)
+  click('禁用 · demo')
+  await screen.findByRole('button', { name: '启用 · demo' })
+  click('启用 · demo')
+  await screen.findByRole('button', { name: '禁用 · demo' })
+  expect(writes).toEqual(['/admin/channels/probe', '/admin/channels/disable', '/admin/channels/enable'])
 })

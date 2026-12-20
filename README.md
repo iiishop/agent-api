@@ -74,7 +74,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 
 ## 接口与 Web
 
-- GET `/healthz` 公开返回运行状态。GET `/v1/models` 只接受租约 Bearer，返回启用渠道和白名单的交集，去重排序。无效、到期或已吊销返回 401。
+- GET `/healthz` 公开返回运行状态。GET `/v1/models` 只接受租约 Bearer，返回启用渠道和白名单的交集，去重排序。成功响应头 `X-Lease-Expires-At-Ms` 提供当前租约到期时间（Unix 毫秒），供独立模型查询页到期清空。无效、到期或已吊销返回 401。
 - 以下管理接口仅接受管理员 Bearer。GET/POST `/admin/channels` 支持 name、models 和可选 disabled、type、base_url、quota、api_key（仅写）。POST `/admin/channels/{enable|disable|probe}` 接收 name。GET/POST `/admin/settings` 读取或设置 global_limit，null 表示不限，0 禁止调用。
 - POST `/admin/channels/update` 按 name 更新，未传字段保留，quota 传 null 取消上限。api_key 留空保留，传 null 清除，传非空值替换。已有凭据时修改地址必须重新提供或显式清除凭据，否则返回 400 api_key_required。导入和更新遇到自身地址或自身 Key 时分别返回 400 `{"error":"self_url"}` 或 `{"error":"self_key"}`。
 - POST `/admin/channels/delete` 接收 name，清空渠道凭据并停止接收新请求，保留在途结算和审计。同名重新导入沿用累计用量。

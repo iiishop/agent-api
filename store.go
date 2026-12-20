@@ -217,20 +217,21 @@ type upstream struct{ kind, base, key, name string }
 // a valid lease without matches (one NULL row). Only load a key for chat.
 func allowed(db interface {
 	Query(string, ...any) (*sql.Rows, error)
-}, key string, now time.Time, target string) ([]model, upstream, error) {
+}, key string, now time.Time, target string) ([]model, upstream, int64, error) {
 	var dest upstream
+	var expiresAt int64
 	rows, err := db.Query(`WITH candidates AS (
  SELECT c.name,c.type,c.base_url,m.value AS model,
  CASE WHEN ?<>'' THEN c.api_key END AS secret
  FROM channels c,json_each(c.models) m
  WHERE c.disabled=0 AND (?='' OR (m.value=? AND c.base_url<>''))
  )
- SELECT DISTINCT c.model,c.type,c.base_url,c.secret,c.name FROM leases l
+ SELECT DISTINCT c.model,c.type,c.base_url,c.secret,c.name,l.expires_at FROM leases l
  LEFT JOIN candidates c ON c.model IN (SELECT value FROM json_each(l.models))
  WHERE l.key_hash=? AND l.status='active' AND l.issued_at<=? AND l.expires_at>?
  ORDER BY c.model,c.name`, target, target, target, digest(key), now.UnixMilli(), now.UnixMilli())
 	if err != nil {
-		return nil, dest, err
+		return nil, dest, 0, err
 	}
 	defer rows.Close()
 	list := []model{}
@@ -238,8 +239,8 @@ func allowed(db interface {
 	for rows.Next() {
 		found = true
 		var id, kind, base, secret, name sql.NullString
-		if err := rows.Scan(&id, &kind, &base, &secret, &name); err != nil {
-			return nil, dest, err
+		if err := rows.Scan(&id, &kind, &base, &secret, &name, &expiresAt); err != nil {
+			return nil, dest, 0, err
 		}
 		if !id.Valid {
 			continue
@@ -253,10 +254,10 @@ func allowed(db interface {
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, dest, err
+		return nil, dest, 0, err
 	}
 	if !found {
-		return nil, dest, sql.ErrNoRows
+		return nil, dest, 0, sql.ErrNoRows
 	}
-	return list, dest, nil
+	return list, dest, expiresAt, nil
 }

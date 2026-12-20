@@ -42,14 +42,14 @@ export function useAdmin(token: string, invalidate: () => void, hideKeys = false
   const [data, setData] = useState<Snapshot>()
   const [failed, setFailed] = useState(false)
   const [loading, setLoading] = useState(false)
-  const [pending, setPending] = useState<string[]>([])
+  const writes = useRef(new Map<string, { controller: AbortController, path: Action }>())
+  const [pending, setPending] = useState(() => new Map(writes.current))
   const conceal = useRef(hideKeys)
   useLayoutEffect(() => {
     conceal.current = hideKeys
     if (hideKeys) setData(previous => previous && withoutKeys(previous))
   }, [hideKeys])
   const read = useRef<AbortController | null>(null)
-  const writes = useRef(new Map<string, AbortController>())
 
   const denied = useCallback((error: unknown) => {
     if (error instanceof AdminError && [401, 403].includes(error.status)) {
@@ -98,7 +98,7 @@ export function useAdmin(token: string, invalidate: () => void, hideKeys = false
   useEffect(() => {
     const active = writes.current
     return () => {
-      active.forEach(controller => controller.abort())
+      active.forEach(({ controller }) => controller.abort())
       active.clear()
     }
   }, [])
@@ -142,8 +142,8 @@ export function useAdmin(token: string, invalidate: () => void, hideKeys = false
     read.current?.abort()
     setLoading(false)
     const controller = new AbortController()
-    active.set(key, controller)
-    setPending([...active.keys()])
+    active.set(key, { controller, path })
+    setPending(new Map(active))
     try {
       const result = await admin<unknown>(token, controller.signal, path, body)
       if (controller.signal.aborted) return
@@ -156,10 +156,11 @@ export function useAdmin(token: string, invalidate: () => void, hideKeys = false
     } finally {
       if (!controller.signal.aborted) {
         active.delete(key)
-        setPending([...active.keys()])
+        setPending(new Map(active))
         if (!active.size) void refresh()
       }
     }
   }
-  return { data, loading, failed, pending, writing: pending.length > 0, refresh, mutate }
+  const channelAction = (name: string) => pending.get('channel:' + name)?.path
+  return { data, loading, failed, channelAction, writing: pending.size > 0, refresh, mutate }
 }

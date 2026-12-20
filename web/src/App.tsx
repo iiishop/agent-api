@@ -1,4 +1,3 @@
-import { fingerprint, type Deadlines } from './admin'
 import { Icon, Title, Refresh } from './Icon'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Console } from './Console'
@@ -73,7 +72,8 @@ function readModels(body: unknown): string[] {
   return [...new Set(ids)]
 }
 
-function Models({ refresh, deadlines }: { refresh: () => void; deadlines: Deadlines }) {
+function Models({ refresh }: { refresh: () => void }) {
+  const deadline = useRef<number | undefined>(undefined)
   const input = useRef<HTMLInputElement>(null)
   const [draft, setDraft] = useState('')
   const [query, setQuery] = useState<{ token: string } | null>(null)
@@ -81,6 +81,7 @@ function Models({ refresh, deadlines }: { refresh: () => void; deadlines: Deadli
   const [message, setMessage] = useState('输入临时 Key，查看本次租约允许使用的模型。')
 
   function edit(value: string) {
+    deadline.current = undefined
     setDraft(value)
     setQuery(null)
     setModels([])
@@ -99,6 +100,13 @@ function Models({ refresh, deadlines }: { refresh: () => void; deadlines: Deadli
       setMessage('鉴权失败，请重新输入有效的临时 Key。')
       input.current?.focus()
     }
+    function schedule(end: number) {
+      clearTimeout(timer)
+      deadline.current = end
+      const delay = end - Date.now()
+      if (delay <= 0) clearLease()
+      else timer = window.setTimeout(() => schedule(end), Math.min(delay, 2147483647))
+    }
     async function load(token: string) {
       try {
         const response = await request('/v1/models', signal, token)
@@ -108,6 +116,9 @@ function Models({ refresh, deadlines }: { refresh: () => void; deadlines: Deadli
           return
         }
         if (!response.ok) throw new Error()
+        const expiry = response.headers.get('X-Lease-Expires-At-Ms')
+        if (expiry !== null && Number.isSafeInteger(Number(expiry))) schedule(Number(expiry))
+        if (signal.aborted) return
         const ids = readModels(await response.json())
         if (signal.aborted) return
         setModels(ids)
@@ -119,23 +130,14 @@ function Models({ refresh, deadlines }: { refresh: () => void; deadlines: Deadli
       }
     }
     const { token } = query
-    if (deadlines.size)
-      void fingerprint(token).then((id) => {
-        const at = deadlines.get(id)
-        if (!at || signal.aborted) return
-        function schedule(end: number) {
-          const delay = end - Date.now()
-          if (delay <= 0) clearLease()
-          else timer = window.setTimeout(() => schedule(end), Math.min(delay, 2147483647))
-        }
-        schedule(at)
-      })
+    if (deadline.current !== undefined) schedule(deadline.current)
+    if (signal.aborted) return
     const stop = poll(controller, () => load(token))
     return () => {
       stop()
       clearTimeout(timer)
     }
-  }, [query, deadlines])
+  }, [query])
 
   return (
     <>
@@ -209,9 +211,7 @@ export function App() {
   const [token, authorize] = useState('')
   const [denied, setDenied] = useState(false)
   const [session, setSession] = useState(0)
-  const deadlines = useRef<Deadlines>(new Map())
   const lock = useCallback((expired = false) => {
-    deadlines.current = new Map()
     authorize('')
     setDenied(expired)
     setSession((n) => n + 1)
@@ -259,14 +259,13 @@ export function App() {
       <main className="wrap" id="main" key={session}>
         <Title text={page} />
         {page === '模型查询' ? (
-          <Models refresh={refresh} deadlines={deadlines.current} />
+          <Models refresh={refresh} />
         ) : token ? (
           <Console
             token={token}
             invalidate={invalidate}
             channels={page === '上游渠道'}
             checkHealth={refresh}
-            deadlines={deadlines.current}
             showChannels={() => setPage('上游渠道')}
           />
         ) : (

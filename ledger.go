@@ -90,7 +90,7 @@ func (a *attempt) reserve(db *sql.DB, key, model string, now func() time.Time) (
 	}
 	defer tx.Rollback()
 	start := now()
-	_, d, err := allowed(tx, key, start, model)
+	_, d, _, err := allowed(tx, key, start, model)
 	if err == sql.ErrNoRows {
 		return d, 401
 	}

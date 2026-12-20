@@ -8,17 +8,36 @@ export function quota(value?: number | null) {
   return value == null ? '不限' : value === 0 ? '0 · 禁止调用' : value.toLocaleString() + ' token'
 }
 
+export type ProbeResult = { target: string; message: string }
+
 type Actions = {
+  probes: Map<string, ProbeResult>
+  recordProbe: (name: string, result: ProbeResult) => void
+  channelAction: ReturnType<typeof useAdmin>['channelAction']
   disabled: boolean
   edit: (channel: Channel) => void
   remove: (name: string) => void
   mutate: ReturnType<typeof useAdmin>['mutate']
 }
 
-function ChannelRow({ row, disabled, edit, remove, mutate }: Actions & { row: Channel }) {
-  const [probe, setProbe] = useState('')
+function ChannelRow({
+  row,
+  disabled,
+  edit,
+  remove,
+  mutate,
+  probes,
+  recordProbe,
+  channelAction,
+}: Actions & { row: Channel }) {
+  const target = JSON.stringify([row.type, row.base_url, row.has_api_key, row.models])
+  const previous = probes.get(row.name)
+  const probe = previous?.target === target ? previous.message : undefined
+  const report = (message: string) => recordProbe(row.name, { target, message })
   const [feedback, setFeedback] = useState('')
-  const [action, setAction] = useState('')
+  const action = channelAction(row.name)
+  const testing = action === 'channels/probe'
+  const toggling = action === 'channels/enable' || action === 'channels/disable'
   const i = Object.keys(providers).indexOf(row.type)
   useEffect(() => {
     if (!feedback) return
@@ -29,18 +48,15 @@ function ChannelRow({ row, disabled, edit, remove, mutate }: Actions & { row: Ch
     const started = performance.now()
     const path = test ? 'channels/probe' : row.disabled ? 'channels/enable' : 'channels/disable'
     setFeedback('')
-    setAction(test ? 'probe' : 'toggle')
     void mutate(
       path,
       { name: row.name },
       () => {
-        setAction('')
-        if (test) setProbe('可达 · 耗时 ' + Math.round(performance.now() - started) + ' ms')
+        if (test) report('可达 · 耗时 ' + Math.round(performance.now() - started) + ' ms')
         setFeedback(test ? '可达' : row.disabled ? '已启用' : '已禁用')
       },
       (reason) => {
-        setAction('')
-        if (test) setProbe(describeError(reason, path))
+        if (test) report(describeError(reason, path))
         setFeedback(test ? '失败' : '未确认')
       },
     )
@@ -82,21 +98,21 @@ function ChannelRow({ row, disabled, edit, remove, mutate }: Actions & { row: Ch
       <div className="act">
         <button
           disabled={locked || !row.base_url}
-          aria-busy={action === 'probe'}
+          aria-busy={testing}
           aria-label={'测活 · ' + row.name}
           onClick={() => run(true)}
         >
           <Icon name={feedback === '可达' ? 'check' : 'pulse'} />
-          {action === 'probe' ? '检测' : feedback === '可达' || feedback === '失败' ? feedback : '测活'}
+          {testing ? '检测' : feedback === '可达' || feedback === '失败' ? feedback : '测活'}
         </button>
         <button
           className="toggle"
           disabled={locked}
-          aria-busy={action === 'toggle'}
+          aria-busy={toggling}
           aria-label={(row.disabled ? '启用' : '禁用') + ' · ' + row.name}
           onClick={() => run(false)}
         >
-          {action === 'toggle' ? '提交中' : toggle}
+          {toggling ? '提交中' : toggle}
         </button>
         <button disabled={locked} aria-label={'编辑 · ' + row.name} onClick={() => edit(row)}>
           编辑

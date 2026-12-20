@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -59,7 +60,7 @@ func routes(db *sql.DB, admin, dist string, now func() time.Time) http.Handler {
 			chat.forward(w, r, d, &a)
 			return
 		}
-		list, _, err := allowed(db, key, now(), "")
+		list, _, expiresAt, err := allowed(db, key, now(), "")
 		if err == sql.ErrNoRows {
 			fail(w, 401)
 			return
@@ -68,6 +69,7 @@ func routes(db *sql.DB, admin, dist string, now func() time.Time) http.Handler {
 			fail(w, 500)
 			return
 		}
+		w.Header().Set("X-Lease-Expires-At-Ms", strconv.FormatInt(expiresAt, 10))
 		reply(w, 200, struct {
 			Object string  `json:"object"`
 			Data   []model `json:"data"`

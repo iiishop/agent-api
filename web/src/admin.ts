@@ -72,11 +72,3 @@ export function describeError(error: unknown, path: Action) {
   if (error.status === 400) return path === 'leases' ? '请检查输入，未指定模型时需有已启用渠道提供模型。' : '请检查名称、地址、凭据与模型列表。'
   return '网关处理失败，请刷新核对。'
 }
-
-export type Deadlines = Map<string, number>
-
-// Retain only expiry metadata across pages, never the lease itself.
-export async function fingerprint(token: string) {
-  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token))
-  return Array.from(new Uint8Array(hash)).join('.')
-}

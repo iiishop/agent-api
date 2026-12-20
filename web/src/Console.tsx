@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import { Icon, Refresh } from './Icon'
-import { type Action, describeError, type Deadlines, fingerprint } from './admin'
+import { type Action, describeError } from './admin'
 import { useAdmin } from './useAdmin'
 import { type Edit, Editor, editTitle, Panel } from './Forms'
 import { Copy, LeaseList, timestamp } from './Leases'
-import { ChannelList, quota } from './Channels'
+import { ChannelList, quota, type ProbeResult } from './Channels'
 
 type Modal =
   | Edit
@@ -18,20 +18,31 @@ export function Console({
   channels,
   checkHealth,
   showChannels,
-  deadlines,
 }: {
   showChannels: () => void
-  deadlines: Deadlines
   token: string
   invalidate: () => void
   channels: boolean
   checkHealth: () => void
 }) {
   const [audit, setAudit] = useState(false)
-  const { data, loading, failed, writing, refresh, mutate } = useAdmin(token, invalidate, channels || audit)
+  const { data, loading, failed, writing, channelAction, refresh, mutate } = useAdmin(
+    token,
+    invalidate,
+    channels || audit,
+  )
   const [modal, setModal] = useState<Modal>()
   const [error, setError] = useState('')
   const [message, setMessage] = useState('')
+  const [probes, setProbes] = useState(new Map<string, ProbeResult>())
+  function recordProbe(name: string, result?: ProbeResult) {
+    setProbes((previous) => {
+      const next = new Map(previous)
+      if (result) next.set(name, result)
+      else next.delete(name)
+      return next
+    })
+  }
   const [channelRevision, setChannelRevision] = useState<Record<string, number>>({})
   const [sync, setSync] = useState('')
   const syncId = useRef(0)
@@ -40,15 +51,6 @@ export function Console({
     const timer = setTimeout(() => setSync(''), 1500)
     return () => clearTimeout(timer)
   }, [sync])
-  useEffect(() => {
-    if (!data || !crypto.subtle) return
-    for (const row of data.leases) {
-      if (!row.key) continue
-      const end = row.expires_at * 1000
-      void fingerprint(row.key).then((id) => deadlines.set(id, end))
-    }
-    for (const [id, end] of deadlines) if (end <= Date.now()) deadlines.delete(id)
-  }, [data, deadlines])
   useEffect(() => {
     syncId.current++
     setSync('')
@@ -79,7 +81,8 @@ export function Console({
           open({ kind: 'created', id: created.id })
         } else {
           open()
-          if (path === 'channels/update' && 'name' in body) {
+          if ((path === 'channels/update' || path === 'channels/delete') && 'name' in body) {
+            recordProbe(String(body.name))
             const name = String(body.name)
             setChannelRevision((previous) => ({ ...previous, [name]: (previous[name] ?? 0) + 1 }))
           }
@@ -284,6 +287,9 @@ export function Console({
           </div>
           <ChannelList
             rows={data.channels}
+            channelAction={channelAction}
+            probes={probes}
+            recordProbe={recordProbe}
             revisions={channelRevision}
             disabled={failed}
             mutate={mutate}
