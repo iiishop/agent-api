@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"modernc.org/sqlite"
+	_ "modernc.org/sqlite"
 )
 
 const schema = `
@@ -121,7 +121,19 @@ func migrate(db *sql.DB) error {
 		if err != nil {
 			return err
 		}
-	} else if version != 2 {
+	}
+	if version >= 0 && version <= 2 {
+		if _, err := tx.Exec(`ALTER TABLE channels ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0 CHECK(deleted IN (0,1) AND (deleted=0 OR disabled=1));
+ PRAGMA user_version=3;`); err != nil {
+			return err
+		}
+	}
+	if version >= 0 && version <= 3 {
+		if _, err := tx.Exec(`ALTER TABLE channels ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;
+ PRAGMA user_version=4;`); err != nil {
+			return err
+		}
+	} else if version != 4 {
 		return errors.New("unknown database version")
 	}
 	if _, err := tx.Exec("CREATE INDEX IF NOT EXISTS usage_reserved ON usage_logs(lease_hash,channel) WHERE " + reservedUsage); err != nil {
@@ -160,11 +172,6 @@ func validModels(ids []string) bool {
 
 func digest(key string) []byte { sum := sha256.Sum256([]byte(key)); return sum[:] }
 
-func duplicate(err error) bool {
-	var e *sqlite.Error
-	return errors.As(err, &e) && e.Code() == 1555 // SQLITE_CONSTRAINT_PRIMARYKEY
-}
-
 type model struct {
 	ID     string `json:"id"`
 	Object string `json:"object"`
@@ -176,7 +183,8 @@ type channelInput struct {
 }
 type channelInfo struct {
 	channel
-	HasAPIKey bool `json:"has_api_key"`
+	HasAPIKey bool  `json:"has_api_key"`
+	Revision  int64 `json:"revision"`
 }
 
 func (c *channelInput) validate() bool {
@@ -216,20 +224,21 @@ type upstream struct{ kind, base, key, name string }
 // a valid lease without matches (one NULL row). Only load a key for chat.
 func allowed(db interface {
 	Query(string, ...any) (*sql.Rows, error)
-}, key string, now time.Time, target string) ([]model, upstream, error) {
+}, key string, now time.Time, target string) ([]model, upstream, int64, error) {
 	var dest upstream
+	var expiresAt int64
 	rows, err := db.Query(`WITH candidates AS (
  SELECT c.name,c.type,c.base_url,m.value AS model,
  CASE WHEN ?<>'' THEN c.api_key END AS secret
  FROM channels c,json_each(c.models) m
  WHERE c.disabled=0 AND (?='' OR (m.value=? AND c.base_url<>''))
  )
- SELECT DISTINCT c.model,c.type,c.base_url,c.secret,c.name FROM leases l
+ SELECT DISTINCT c.model,c.type,c.base_url,c.secret,c.name,l.expires_at FROM leases l
  LEFT JOIN candidates c ON c.model IN (SELECT value FROM json_each(l.models))
  WHERE l.key_hash=? AND l.status='active' AND l.issued_at<=? AND l.expires_at>?
  ORDER BY c.model,c.name`, target, target, target, digest(key), now.UnixMilli(), now.UnixMilli())
 	if err != nil {
-		return nil, dest, err
+		return nil, dest, 0, err
 	}
 	defer rows.Close()
 	list := []model{}
@@ -237,8 +246,8 @@ func allowed(db interface {
 	for rows.Next() {
 		found = true
 		var id, kind, base, secret, name sql.NullString
-		if err := rows.Scan(&id, &kind, &base, &secret, &name); err != nil {
-			return nil, dest, err
+		if err := rows.Scan(&id, &kind, &base, &secret, &name, &expiresAt); err != nil {
+			return nil, dest, 0, err
 		}
 		if !id.Valid {
 			continue
@@ -252,10 +261,10 @@ func allowed(db interface {
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, dest, err
+		return nil, dest, 0, err
 	}
 	if !found {
-		return nil, dest, sql.ErrNoRows
+		return nil, dest, 0, sql.ErrNoRows
 	}
-	return list, dest, nil
+	return list, dest, expiresAt, nil
 }

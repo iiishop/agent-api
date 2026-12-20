@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -59,7 +60,7 @@ func routes(db *sql.DB, admin, dist string, now func() time.Time) http.Handler {
 			chat.forward(w, r, d, &a)
 			return
 		}
-		list, _, err := allowed(db, key, now(), "")
+		list, _, expiresAt, err := allowed(db, key, now(), "")
 		if err == sql.ErrNoRows {
 			fail(w, 401)
 			return
@@ -68,6 +69,7 @@ func routes(db *sql.DB, admin, dist string, now func() time.Time) http.Handler {
 			fail(w, 500)
 			return
 		}
+		w.Header().Set("X-Lease-Expires-At-Ms", strconv.FormatInt(expiresAt, 10))
 		reply(w, 200, struct {
 			Object string  `json:"object"`
 			Data   []model `json:"data"`
@@ -83,37 +85,10 @@ func routes(db *sql.DB, admin, dist string, now func() time.Time) http.Handler {
 		}
 		manage.ServeHTTP(w, r)
 	}))
-	manage.HandleFunc("POST /admin/channels", func(w http.ResponseWriter, r *http.Request) {
-		var c channelInput
-		if !decode(w, r, &c) || !c.validate() || selfURL(r, c.BaseURL) || c.APIKey == admin || strings.HasPrefix(c.APIKey, "lease_") {
-			fail(w, 400)
-			return
-		}
-		if c.APIKey != "" {
-			var issued bool
-			if db.QueryRow("SELECT EXISTS(SELECT 1 FROM leases WHERE key_hash=?)", digest(c.APIKey)).Scan(&issued) != nil {
-				fail(w, 500)
-				return
-			}
-			if issued {
-				fail(w, 400)
-				return
-			}
-		}
-		ids, _ := json.Marshal(c.Models)
-		_, err := db.Exec("INSERT INTO channels(name,models,disabled,type,base_url,api_key,quota) VALUES(?,?,?,?,?,?,?)", c.Name, string(ids), c.Disabled, c.Kind, c.BaseURL, c.APIKey, c.Quota)
-		if duplicate(err) {
-			fail(w, 409)
-			return
-		}
-		if err != nil {
-			fail(w, 500)
-			return
-		}
-		reply(w, 201, channelInfo{c.channel, c.APIKey != ""})
-	})
+	manage.HandleFunc("POST /admin/channels", saveChannel(db, admin, false))
+	manage.HandleFunc("POST /admin/channels/update", saveChannel(db, admin, true))
 	manage.HandleFunc("GET /admin/channels", func(w http.ResponseWriter, r *http.Request) {
-		rows, err := db.Query("SELECT name,models,disabled,type,base_url,api_key<>'',quota FROM channels ORDER BY name")
+		rows, err := db.Query("SELECT name,models,disabled,type,base_url,api_key<>'',quota,revision FROM channels WHERE deleted=0 ORDER BY name")
 		if err != nil {
 			fail(w, 500)
 			return
@@ -123,7 +98,7 @@ func routes(db *sql.DB, admin, dist string, now func() time.Time) http.Handler {
 		for rows.Next() {
 			var c channelInfo
 			var raw []byte
-			if rows.Scan(&c.Name, &raw, &c.Disabled, &c.Kind, &c.BaseURL, &c.HasAPIKey, &c.Quota) != nil || json.Unmarshal(raw, &c.Models) != nil {
+			if rows.Scan(&c.Name, &raw, &c.Disabled, &c.Kind, &c.BaseURL, &c.HasAPIKey, &c.Quota, &c.Revision) != nil || json.Unmarshal(raw, &c.Models) != nil {
 				fail(w, 500)
 				return
 			}

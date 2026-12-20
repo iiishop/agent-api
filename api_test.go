@@ -28,6 +28,7 @@ func TestLifecycle(t *testing.T) {
 		}
 	}
 	stop := start()
+	var expiry string
 	call := func(method, url, key, body string, code int) string {
 		t.Helper()
 		r := httptest.NewRequest(method, url, strings.NewReader(body))
@@ -36,6 +37,7 @@ func TestLifecycle(t *testing.T) {
 		}
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, r)
+		expiry = w.Header().Get("X-Lease-Expires-At-Ms")
 		if w.Code != code || !json.Valid(w.Body.Bytes()) || strings.Contains(w.Body.String(), admin) {
 			t.Fatalf("%s got %d", url, w.Code)
 		}
@@ -68,6 +70,9 @@ func TestLifecycle(t *testing.T) {
 	if json.Unmarshal([]byte(empty), &missing) != nil || call("GET", models, missing.Key, "", 200) != `{"object":"list","data":[]}` {
 		t.Fatal("empty scope")
 	}
+	if expiry != "1060000" {
+		t.Fatal("missing deadline for empty scope")
+	}
 	key := issue()
 	stop()
 	stop = start()
@@ -80,6 +85,9 @@ func TestLifecycle(t *testing.T) {
 	if call("GET", models, key, "", 200) != `{"object":"list","data":[{"id":"ok","object":"model"}]}` {
 		t.Fatal("scope")
 	}
+	if expiry != "4600000" {
+		t.Fatal("missing deadline after restart")
+	}
 	revoke := `{"key":"` + key + `"}`
 	call("POST", leases+"/revoke", key, revoke, 401)
 	call("POST", leases+"/revoke", admin, revoke, 200)
@@ -87,6 +95,9 @@ func TestLifecycle(t *testing.T) {
 	key = issue()
 	now = now.Add(time.Hour)
 	call("GET", models, key, "", 401)
+	if expiry != "" {
+		t.Fatal("deadline disclosed after expiry")
+	}
 	data, err := os.ReadFile(path)
 	if err != nil || strings.Contains(string(data), key) {
 		t.Fatal("storage")
