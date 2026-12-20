@@ -11,6 +11,16 @@ export const statusText = {
   exhausted: '已耗尽',
 }
 
+export function quotaPercent(used: Lease['used_tokens'], quota: Lease['quota']) {
+  if (used >= quota) return { percent: 100, label: 100 }
+  const percent = (100 * Number(used)) / Number(quota)
+  // Round half up using exact integers, even at an int64 rounding boundary.
+  const limit = BigInt(quota)
+  const rounded = (100n * BigInt(used) + limit / 2n) / limit
+  const label = Math.min(99, Number(rounded))
+  return { percent: percent >= 100 ? label : percent, label }
+}
+
 export function timestamp(seconds: number) {
   return new Date(seconds * 1000).toISOString().slice(0, 19).replace('T', ' ')
 }
@@ -111,7 +121,7 @@ function LeaseRow({
 }) {
   const copyDisabled = disabled || (row.key_available && !row.key)
   const id = useId()
-  const percent = (row.used_tokens / row.quota) * 100
+  const { percent, label } = quotaPercent(row.used_tokens, row.quota)
   return (
     <article aria-label={row.name + ' ' + row.id}>
       <div className="grid">
@@ -157,10 +167,10 @@ function LeaseRow({
               <b>{row.used_tokens.toLocaleString()}</b>{' '}
               <span className="sub">/ {row.quota.toLocaleString()}</span>
             </span>
-            <small className={percent >= 90 ? 'warn' : ''}>{Math.round(percent)}%</small>
+            <small className={percent >= 90 ? 'warn' : ''}>{label}%</small>
           </div>
           <div className={percent >= 90 ? 'meter hot' : 'meter'}>
-            <div style={{ width: Math.min(100, percent) + '%' }} />
+            <div style={{ width: percent + '%' }} />
           </div>
           <button
             className="jump"

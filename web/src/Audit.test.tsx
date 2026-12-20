@@ -122,6 +122,30 @@ it('follows UTC midnight only for an unpinned current day', async () => {
   expect(button(/2026-01-03/).getAttribute('aria-pressed')).toBe('true')
 })
 
+it.each([
+  [460, 800, '58%'],
+  [300, 301, '99%'],
+  [301, 301, '100%'],
+  [310, 301, '100%'],
+])('shows consistent quota for %i/%i in history and detail', async (used_tokens, quota, label) => {
+  const item = { ...lease, used_tokens, quota }
+  vi.stubGlobal('fetch', async (url: string) => {
+    if (url === '/healthz') return Response.json({ status: 'ok' })
+    if (url === '/admin/audit?key_id=a') return Response.json({ ...report, lease: item })
+    return Response.json(url.includes('leases') ? [{ ...item, models: ['alpha'] }] : [])
+  })
+  render(<App />)
+  fireEvent.change(screen.getByLabelText('管理员令牌'), { target: { value: 'synthetic' } })
+  click('授权管理')
+  await screen.findByText('历史')
+  click(/历史/)
+  click('重复')
+  screen.getByText(label)
+  click(/用量详情/)
+  await screen.findByText('未记录')
+  screen.getByText(label)
+})
+
 it('restores expanded history and focus through browser back, then reopens on forward', async () => {
   vi.stubGlobal('fetch', async (url: string) => {
     if (url === '/healthz') return Response.json({ status: 'ok' })

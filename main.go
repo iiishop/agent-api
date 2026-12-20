@@ -18,24 +18,6 @@ import (
 
 var usage = errors.New("invalid command or flags, try agent-api --help")
 
-var examples = map[string]string{
-	"create":          "Usage: agent-api create [--name demo --purpose testing --quota 10000] [--ttl 24h] [--models a,b]",
-	"list":            "Usage: agent-api list [--all]",
-	"delete":          "Usage: agent-api delete [--name demo | --id ID] (defaults to AGENT_API_KEY)",
-	"import":          "Usage: agent-api import --name local --type ollama --base-url http://127.0.0.1:11434 --models a,b [--quota 10000] [--api-key-env UPSTREAM_KEY]",
-	"channel enable":  "Usage: agent-api channel enable --name local",
-	"channel disable": "Usage: agent-api channel disable --name local",
-	"channel probe":   "Usage: agent-api channel probe --name local",
-	"quota":           "Usage: agent-api quota --global 100000",
-	"serve":           "Requires AGENT_API_ADMIN. Start the loopback server.\nUsage: agent-api serve",
-	"status":          "Check server health. No token required.\nUsage: agent-api status",
-	"models":          "Requires AGENT_API_KEY. List allowed models.\nUsage: agent-api models",
-	"channel add":     "Requires AGENT_API_ADMIN, --name and --models (comma separated). Add --base-url to enable forwarding.\nUsage: agent-api channel add --name local --models a,b --type ollama --base-url http://127.0.0.1:11434",
-	"channel list":    "Requires AGENT_API_ADMIN. List channels and key presence.\nUsage: agent-api channel list",
-	"lease issue":     "Requires AGENT_API_ADMIN, --issue, --models, --limit (>0) and --ttl (>=1s).\nUsage: agent-api lease issue --issue demo --models a,b --limit 10 --ttl 1h",
-	"lease revoke":    "Requires AGENT_API_ADMIN and target AGENT_API_KEY.\nUsage: agent-api lease revoke",
-}
-
 const defaultAddr = "127.0.0.1:8080"
 
 func main() {
@@ -45,163 +27,252 @@ func main() {
 	}
 }
 
+type options struct {
+	addr, output, admin, key                                 string
+	name, models, issue, ttl, path, dist, kind, base, keyEnv string
+	purpose, id                                              string
+	disabled, all, quotaSet                                  bool
+	limit                                                    int64
+}
+
+type command struct {
+	name    string
+	aliases []string
+	usage   string
+	flags   func(*flag.FlagSet, *options)
+	run     func(*options) error
+}
+
+var commands = []command{
+	{
+		name: "serve", usage: "Requires AGENT_API_ADMIN. Start the loopback server.\nUsage: agent-api %s",
+		flags: func(flags *flag.FlagSet, o *options) {
+			flags.StringVar(&o.path, "db", "agent-api.db", "SQLite path")
+			flags.StringVar(&o.dist, "web", "web/dist", "static files")
+		},
+		run: func(o *options) error {
+			if !valid(o.admin) || strings.HasPrefix(o.admin, "lease_") {
+				return errors.New("set AGENT_API_ADMIN to a dedicated admin token")
+			}
+			return serve(o.addr, o.path, o.dist, o.admin)
+		},
+	},
+	{
+		name: "status", usage: "Check server health. No token required.\nUsage: agent-api %s",
+		run: func(o *options) error {
+			return request(o.addr, "/healthz", "", nil)
+		},
+	},
+	{
+		name: "models", usage: "Requires AGENT_API_KEY. List allowed models.\nUsage: agent-api %s",
+		run: func(o *options) error {
+			return request(o.addr, "/v1/models", o.key, nil)
+		},
+	},
+	{
+		name: "channel list", usage: "Requires AGENT_API_ADMIN. List channels and key presence.\nUsage: agent-api %s",
+		run: func(o *options) error {
+			return request(o.addr, "/admin/channels", o.admin, nil)
+		},
+	},
+	{
+		name: "create", usage: "Usage: agent-api %s [--name demo --purpose testing --quota 10000] [--ttl 24h] [--models a,b]",
+		flags: func(flags *flag.FlagSet, o *options) {
+			flags.StringVar(&o.name, "name", "", "key name")
+			flags.StringVar(&o.purpose, "purpose", "", "intended use")
+			flags.StringVar(&o.models, "models", "", "comma-separated IDs (defaults to enabled models)")
+			flags.StringVar(&o.ttl, "ttl", "", "duration 1s to 720h (default 24h)")
+			flags.Int64Var(&o.limit, "quota", 0, "token budget")
+		},
+		run: func(o *options) error {
+			in := lease{Name: o.name, Purpose: o.purpose, Quota: o.limit, TTL: o.ttl}
+			if o.models != "" {
+				in.Models = strings.Split(o.models, ",")
+			}
+			if o.name == "" && o.purpose == "" && o.limit == 0 && o.ttl == "" {
+				if err := promptLease(&in); err != nil {
+					return err
+				}
+			}
+			return request(o.addr, "/admin/leases", o.admin, in)
+		},
+	},
+	{
+		name: "list", usage: "Usage: agent-api %s [--all]",
+		flags: func(flags *flag.FlagSet, o *options) {
+			flags.BoolVar(&o.all, "all", false, "include historical keys")
+		},
+		run: func(o *options) error {
+			return request(o.addr, "/admin/leases?all="+strconv.FormatBool(o.all), o.admin, nil)
+		},
+	},
+	{
+		name: "delete", usage: "Usage: agent-api %s [--name demo | --id ID] (defaults to AGENT_API_KEY)",
+		flags: func(flags *flag.FlagSet, o *options) {
+			flags.StringVar(&o.name, "name", "", "unique name")
+			flags.StringVar(&o.id, "id", "", "key ID")
+		},
+		run: func(o *options) error {
+			target := selector{Name: o.name, ID: o.id}
+			if o.name == "" && o.id == "" {
+				target.Key = o.key
+			}
+			return request(o.addr, "/admin/leases/revoke", o.admin, target)
+		},
+	},
+	channelCommand("enable"),
+	channelCommand("disable"),
+	channelCommand("probe"),
+	{
+		name: "quota", usage: "Usage: agent-api %s --global 100000",
+		flags: func(flags *flag.FlagSet, o *options) {
+			flags.Int64Var(&o.limit, "global", -1, "global token budget")
+		},
+		run: func(o *options) error {
+			return request(o.addr, "/admin/settings", o.admin, map[string]int64{"global_limit": o.limit})
+		},
+	},
+	{
+		name: "channel add", usage: "Requires AGENT_API_ADMIN, --name and --models (comma separated). Add --base-url to enable forwarding.\nUsage: agent-api %s --name local --models a,b --type ollama --base-url http://127.0.0.1:11434",
+		flags: channelFlags, run: submitChannel(false),
+	},
+	{
+		name: "import", aliases: []string{"channel import"}, usage: "Usage: agent-api %s --name local --type ollama --base-url http://127.0.0.1:11434 --models a,b [--quota 10000] [--api-key-env UPSTREAM_KEY]",
+		flags: channelFlags, run: submitChannel(true),
+	},
+	{
+		name: "lease issue", usage: "Requires AGENT_API_ADMIN, --issue, --models, --limit (>0) and --ttl (>=1s).\nUsage: agent-api %s --issue demo --models a,b --limit 10 --ttl 1h",
+		flags: func(flags *flag.FlagSet, o *options) {
+			flags.StringVar(&o.issue, "issue", "", "ticket")
+			flags.StringVar(&o.ttl, "ttl", "", "duration")
+			flags.Int64Var(&o.limit, "limit", 0, "quota")
+			flags.StringVar(&o.models, "models", "", "model IDs")
+		},
+		run: func(o *options) error {
+			return request(o.addr, "/admin/leases", o.admin, lease{Issue: o.issue, Models: strings.Split(o.models, ","), Limit: o.limit, TTL: o.ttl})
+		},
+	},
+	{
+		name: "lease revoke", usage: "Requires AGENT_API_ADMIN and target AGENT_API_KEY.\nUsage: agent-api %s",
+		run: func(o *options) error {
+			return request(o.addr, "/admin/leases/revoke", o.admin, map[string]string{"key": o.key})
+		},
+	},
+}
+
+func channelNameFlags(flags *flag.FlagSet, o *options) {
+	flags.StringVar(&o.name, "name", "", "channel name")
+}
+
+func channelFlags(flags *flag.FlagSet, o *options) {
+	flags.Int64Var(&o.limit, "quota", -1, "channel token budget")
+	flags.StringVar(&o.kind, "type", "openai", "openai, anthropic, ollama or llama_server")
+	flags.StringVar(&o.base, "base-url", "", "upstream URL with optional /v1 (omit for listing only)")
+	flags.StringVar(&o.keyEnv, "api-key-env", "", "name of environment variable holding the upstream key")
+	channelNameFlags(flags, o)
+	flags.BoolVar(&o.disabled, "disabled", false, "disable channel")
+	flags.StringVar(&o.models, "models", "", "model IDs")
+}
+
+func channelCommand(action string) command {
+	return command{
+		name: "channel " + action, usage: "Usage: agent-api %s --name local", flags: channelNameFlags,
+		run: func(o *options) error {
+			return request(o.addr, "/admin/channels/"+action, o.admin, map[string]string{"name": o.name})
+		},
+	}
+}
+
+func submitChannel(requireBase bool) func(*options) error {
+	return func(o *options) error {
+		if requireBase && o.base == "" {
+			return usage
+		}
+		var quota *int64
+		if o.quotaSet {
+			quota = &o.limit
+		}
+		if o.kind == "llama-server" {
+			o.kind = "llama_server"
+		}
+		var upstreamKey string
+		if o.keyEnv != "" {
+			upstreamKey = os.Getenv(o.keyEnv)
+			if upstreamKey == "" || upstreamKey == o.admin || upstreamKey == o.key {
+				return errors.New("set a dedicated upstream key variable")
+			}
+		}
+		return request(o.addr, "/admin/channels", o.admin, channelInput{
+			channel: channel{Quota: quota, Kind: o.kind, BaseURL: o.base, Name: o.name, Models: strings.Split(o.models, ","), Disabled: o.disabled},
+			APIKey:  upstreamKey,
+		})
+	}
+}
+
+func isHelp(arg string) bool { return arg == "--help" || arg == "-h" }
+
 func run(args []string) error {
 	if len(args) == 0 {
 		return usage
 	}
-	command, args := args[0], args[1:]
-	if command == "--help" || command == "-h" {
+	root := isHelp(args[0])
+	if root {
 		fmt.Println("Usage: agent-api <command> [--addr IP:port] [--output json]\nUse <command> --help for flags.")
-		for _, cmd := range []string{"serve", "status", "models", "create", "list", "delete", "import", "channel enable", "channel disable", "channel probe", "quota", "channel add", "channel list", "lease issue", "lease revoke"} {
-			fmt.Println(examples[cmd])
+	}
+	printed := false
+	for _, cmd := range commands {
+		for _, name := range append([]string{cmd.name}, cmd.aliases...) {
+			group, sub, grouped := strings.Cut(name, " ")
+			if root || (grouped && args[0] == group && len(args) > 1 && isHelp(args[1])) {
+				fmt.Printf(cmd.usage+"\n", name)
+				printed = true
+				continue
+			}
+			if args[0] == name {
+				return cmd.execute(name, args[1:])
+			}
+			if grouped && args[0] == group && len(args) > 1 && args[1] == sub {
+				return cmd.execute(name, args[2:])
+			}
 		}
+	}
+	if printed {
 		return nil
 	}
-	if command == "channel" || command == "lease" {
-		if len(args) == 0 {
-			return usage
-		}
-		if args[0] == "--help" || args[0] == "-h" {
-			if command == "channel" {
-				for _, cmd := range []string{"channel add", "channel list", "import", "channel enable", "channel disable", "channel probe"} {
-					fmt.Println(examples[cmd])
-				}
-			} else {
-				fmt.Println(examples["lease issue"], "\n"+examples["lease revoke"])
-			}
-			return nil
-		}
-		command += " " + args[0]
-		args = args[1:]
-	}
-	if command == "channel import" {
-		command = "import"
-	}
-	flags := flag.NewFlagSet(command, flag.ContinueOnError)
+	return usage
+}
+
+func (cmd command) execute(name string, args []string) error {
+	flags := flag.NewFlagSet(name, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	addr := flags.String("addr", defaultAddr, "loopback IP:port")
-	output := flags.String("output", "json", "json")
-	var name, models, issue, ttl, path, dist, kind, base, keyEnv string
-	var disabled, all bool
-	var purpose, id string
-	var limit int64
-	switch command {
-	case "serve":
-		flags.StringVar(&path, "db", "agent-api.db", "SQLite path")
-		flags.StringVar(&dist, "web", "web/dist", "static files")
-	case "create":
-		flags.StringVar(&name, "name", "", "key name")
-		flags.StringVar(&purpose, "purpose", "", "intended use")
-		flags.StringVar(&models, "models", "", "comma-separated IDs (defaults to enabled models)")
-		flags.StringVar(&ttl, "ttl", "", "duration 1s to 720h (default 24h)")
-		flags.Int64Var(&limit, "quota", 0, "token budget")
-	case "list":
-		flags.BoolVar(&all, "all", false, "include historical keys")
-	case "delete":
-		flags.StringVar(&name, "name", "", "unique name")
-		flags.StringVar(&id, "id", "", "key ID")
-	case "quota":
-		flags.Int64Var(&limit, "global", -1, "global token budget")
-	case "channel enable", "channel disable", "channel probe":
-		flags.StringVar(&name, "name", "", "channel name")
-	case "channel add", "import":
-		flags.Int64Var(&limit, "quota", -1, "channel token budget")
-		flags.StringVar(&kind, "type", "openai", "openai, anthropic, ollama or llama_server")
-		flags.StringVar(&base, "base-url", "", "upstream URL with optional /v1 (omit for listing only)")
-		flags.StringVar(&keyEnv, "api-key-env", "", "name of environment variable holding the upstream key")
-		flags.StringVar(&name, "name", "", "channel name")
-		flags.BoolVar(&disabled, "disabled", false, "disable channel")
-		flags.StringVar(&models, "models", "", "model IDs")
-	case "lease issue":
-		flags.StringVar(&issue, "issue", "", "ticket")
-		flags.StringVar(&ttl, "ttl", "", "duration")
-		flags.Int64Var(&limit, "limit", 0, "quota")
-		flags.StringVar(&models, "models", "", "model IDs")
-	case "status", "models", "channel list", "lease revoke":
-	default:
-		return usage
+	var o options
+	flags.StringVar(&o.addr, "addr", defaultAddr, "loopback IP:port")
+	flags.StringVar(&o.output, "output", "json", "json")
+	if cmd.flags != nil {
+		cmd.flags(flags, &o)
 	}
 	parseErr := flags.Parse(args)
 	if parseErr == flag.ErrHelp {
-		fmt.Println(examples[command])
+		fmt.Printf(cmd.usage+"\n", name)
 		flags.SetOutput(os.Stdout)
 		flags.PrintDefaults()
 		return nil
 	}
-	if parseErr != nil || flags.NArg() != 0 || *output != "json" {
+	if parseErr != nil || flags.NArg() != 0 || o.output != "json" {
 		return usage
 	}
-	host, _, err := net.SplitHostPort(*addr)
+	host, _, err := net.SplitHostPort(o.addr)
 	if err != nil || !net.ParseIP(host).IsLoopback() {
 		return errors.New("use a loopback IP and port")
 	}
-	admin := os.Getenv("AGENT_API_ADMIN")
-	key := os.Getenv("AGENT_API_KEY")
-	switch command {
-	case "serve":
-		if !valid(admin) || strings.HasPrefix(admin, "lease_") {
-			return errors.New("set AGENT_API_ADMIN to a dedicated admin token")
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "quota" {
+			o.quotaSet = true
 		}
-		return serve(*addr, path, dist, admin)
-	case "status":
-		return request(*addr, "/healthz", "", nil)
-	case "models":
-		return request(*addr, "/v1/models", key, nil)
-	case "channel list":
-		return request(*addr, "/admin/channels", admin, nil)
-	case "create":
-		in := lease{Name: name, Purpose: purpose, Quota: limit, TTL: ttl}
-		if models != "" {
-			in.Models = strings.Split(models, ",")
-		}
-		if name == "" && purpose == "" && limit == 0 && ttl == "" {
-			if err := promptLease(&in); err != nil {
-				return err
-			}
-		}
-		return request(*addr, "/admin/leases", admin, in)
-	case "list":
-		return request(*addr, "/admin/leases?all="+strconv.FormatBool(all), admin, nil)
-	case "delete":
-		target := selector{Name: name, ID: id}
-		if name == "" && id == "" {
-			target.Key = key
-		}
-		return request(*addr, "/admin/leases/revoke", admin, target)
-	case "channel enable", "channel disable", "channel probe":
-		return request(*addr, "/admin/channels/"+strings.TrimPrefix(command, "channel "), admin, map[string]string{"name": name})
-	case "quota":
-		return request(*addr, "/admin/settings", admin, map[string]int64{"global_limit": limit})
-	case "channel add", "import":
-		if command == "import" && base == "" {
-			return usage
-		}
-		var quota *int64
-		flags.Visit(func(f *flag.Flag) {
-			if f.Name == "quota" {
-				quota = &limit
-			}
-		})
-		if kind == "llama-server" {
-			kind = "llama_server"
-		}
-		var upstreamKey string
-		if keyEnv != "" {
-			upstreamKey = os.Getenv(keyEnv)
-			if upstreamKey == "" || upstreamKey == admin || upstreamKey == key {
-				return errors.New("set a dedicated upstream key variable")
-			}
-		}
-		return request(*addr, "/admin/channels", admin, channelInput{
-			channel: channel{Quota: quota, Kind: kind, BaseURL: base, Name: name, Models: strings.Split(models, ","), Disabled: disabled},
-			APIKey:  upstreamKey,
-		})
-	case "lease issue":
-		return request(*addr, "/admin/leases", admin, lease{Issue: issue, Models: strings.Split(models, ","), Limit: limit, TTL: ttl})
-	case "lease revoke":
-		return request(*addr, "/admin/leases/revoke", admin, map[string]string{"key": key})
-	}
-	return usage
+	})
+	o.admin = os.Getenv("AGENT_API_ADMIN")
+	o.key = os.Getenv("AGENT_API_KEY")
+	return cmd.run(&o)
 }
 
 func promptLease(in *lease) error {
@@ -266,7 +337,14 @@ func request(addr, path, token string, input any) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
-		msg, _ := json.Marshal(map[string]any{"error": http.StatusText(resp.StatusCode), "status": resp.StatusCode})
+		message := http.StatusText(resp.StatusCode)
+		if resp.StatusCode == http.StatusBadRequest && path == "/admin/channels" && input != nil {
+			var result struct{ Error string }
+			if json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&result) == nil && result.Error == "self_url" {
+				message = "已阻止回环，请将 Base URL 换成上游地址，不能使用本机网关地址。"
+			}
+		}
+		msg, _ := json.Marshal(map[string]any{"error": message, "status": resp.StatusCode})
 		return errors.New(string(msg))
 	}
 	var result json.RawMessage

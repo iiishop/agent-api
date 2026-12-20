@@ -61,7 +61,7 @@ unset AGENT_API_KEY AGENT_API_ADMIN
 
 - `openai`（默认）、`ollama`、`llama_server` 使用 OpenAI 兼容接口，`anthropic` 使用 Messages。地址可带路径前缀和末尾的 `/v1`，不得带用户信息、查询或片段。不跟随重定向。
 - 无地址的旧渠道仍可列出模型，但不会转发。可用新名称登记同一模型。多个启用渠道提供同名模型时，只考虑有地址的渠道，按渠道名 SQLite BINARY 升序选首个，失败不自动重试或改投。
-- POST `/v1/chat/completions` 使用租约 Bearer。未授权或没有可用渠道返回 403。上游 4xx/5xx 保留状态码，仅返回标准错误文本，网关连接、重定向或协议故障返回 502，流开始后失败发送脱敏错误事件并结束。请求、单个 SSE 事件和普通响应分别最多 32 MiB，上游等待响应头最多 1 分钟，总时限 5 分钟。
+- POST `/v1/chat/completions` 使用租约 Bearer。凭据无效、已过期、已吊销或不是租约凭据时返回 401。租约有效但模型未授权或没有可用渠道时返回 403。上游 4xx/5xx 保留状态码，仅返回标准错误文本，网关连接、重定向或协议故障返回 502，流开始后失败发送脱敏错误事件并结束。请求、单个 SSE 事件和普通响应分别最多 32 MiB，上游等待响应头最多 1 分钟，总时限 5 分钟。
 - 支持普通响应和 `stream: true`。Anthropic 转换支持文本、系统提示、多轮工具调用及结果，未指定输出上限时默认 4096 tokens。不支持图片和音频转换。
 
 在吊销前，可用已签发的 Key 调用本机模型。
@@ -84,6 +84,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 - Web 对 `/admin/channels/{update|delete|enable|disable|probe}` 发起 POST 时同时提交名称和正整数版本，例如 `{"name":"demo","revision":2}`。编辑、删除使用打开弹窗时的版本，启停、测活使用点击行的版本。update 和 delete 必须传版本。旧 CLI 的 enable、disable 和 probe 可以省略版本，此时操作该名称的当前渠道。
 - 显式无效版本（包括 null 和 0）返回 400，已移除返回 404，版本不符返回 409 `{"error":"channel_changed"}`，不写入也不发起测活。导入重名仍返回普通 409。遇到渠道变更时管理台清除旧输入并回读，请重新打开确认，操作不会自动重放。
 - POST `/admin/leases` 接收 name、purpose、quota 及可选 models、ttl，兼容 issue、models、limit、ttl。GET `/admin/leases?all=true` 查历史。POST `/admin/leases/revoke` 接收 key、id、name 之一。
+- Anthropic 转换后的聊天回包中，`usage.total_tokens` 只计输入与输出。额度账本和 Web 审计还计入上游单独报告的缓存读取（`cache_read_tokens`）和写入（`cache_write_tokens`）。例如输入 10、输出 5、缓存读 3、写 2 时，回包为 15，额度扣减与审计总量为 20。
 - GET `/admin/audit` 返回 UTC 日期 `today`、今日用量 `today_usage`、累计用量 `total`、累计分模型 `models` 和按请求准入日期升序的 `days`。无记录的日期省略。每日按 `keys`（key_id、name）和 `models` 分组。各层保留输入、输出、缓存读写四项，以账本 `total_tokens` 为准。
 - GET `/admin/audit?key_id=ID` 使用列表 ID 区分同名 Key，返回单 Key 统计和不含密钥的 `lease`，省略每日 keys。无用量时 days、models 为空数组，未知 ID 返回 404。生效 `issued_at`、计划到期 `expires_at` 和首次撤销 `revoked_at` 均为 Unix 秒。v5 新增 `leases.revoked_at`，重复撤销不改写。旧版已撤销记录该值为 null，表示撤销时间未知。
 - GET `/admin/usage?group=day` 按 UTC 日统计，group 可换为 key、model 或 logs（逐次记录），附加 `&key_id=ID` 过滤。各组含 calls、input_tokens、output_tokens、cache_read_tokens、cache_write_tokens 和 total_tokens。OpenAI prompt 中已包含的缓存读取只计一次。仅有总量时保留总量，不推算拆分。

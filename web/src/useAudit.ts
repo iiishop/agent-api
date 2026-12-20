@@ -50,6 +50,10 @@ function validUsage(u: Usage) {
   )
 }
 
+function validCounter(value: number | bigint) {
+  return typeof value === 'bigint' || Number.isSafeInteger(value)
+}
+
 function validReport(r: AuditReport, id?: string) {
   const l = r.lease
   const models = (rows: ModelUsage[]) =>
@@ -60,8 +64,8 @@ function validReport(r: AuditReport, id?: string) {
       ([l.issued_at, l.expires_at, l.revoked_at ?? 0].every(
         (t) => Number.isFinite(t) && Math.abs(t) <= 8640000000000,
       ) &&
-        Number.isFinite(l.quota) &&
-        Number.isFinite(l.used_tokens))) &&
+        validCounter(l.quota) && l.quota > 0 &&
+        validCounter(l.used_tokens) && l.used_tokens >= 0)) &&
     Number.isFinite(Date.parse(r.today)) &&
     validUsage(r.today_usage) &&
     validUsage(r.total) &&

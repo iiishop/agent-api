@@ -163,7 +163,7 @@ func channelActions(mux *http.ServeMux, db *sql.DB) {
 			}
 			ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 			defer cancel()
-			req, err := http.NewRequestWithContext(ctx, "GET", strings.TrimSuffix(d.base, "/v1")+"/v1/models", nil)
+			req, err := http.NewRequestWithContext(ctx, "GET", d.endpoint("/models"), nil)
 			if err != nil {
 				fail(w, 400)
 				return

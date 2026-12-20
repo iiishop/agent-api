@@ -43,7 +43,7 @@ const fields = [
   'cache_write_tokens',
 ] as const
 export const labels = ['总计', '输入', '输出', '缓存读取', '缓存写入']
-export const fmt = (n: number) => n.toLocaleString('en-US')
+export const fmt = (n: number | bigint) => n.toLocaleString('en-US')
 export const gap = (u: Usage) =>
   u.total_tokens - u.input_tokens - u.output_tokens - u.cache_read_tokens - u.cache_write_tokens
 export function values(u: Usage) {
