@@ -82,11 +82,13 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 - Web 对 `/admin/channels/{update|delete|enable|disable|probe}` 发起 POST 时同时提交名称和正整数版本，例如 `{"name":"demo","revision":2}`。编辑、删除使用打开弹窗时的版本，启停、测活使用点击行的版本。update 和 delete 必须传版本。旧 CLI 的 enable、disable 和 probe 可以省略版本，此时操作该名称的当前渠道。
 - 显式无效版本（包括 null 和 0）返回 400，已移除返回 404，版本不符返回 409 `{"error":"channel_changed"}`，不写入也不发起测活。导入重名仍返回普通 409。遇到渠道变更时管理台清除旧输入并回读，请重新打开确认，操作不会自动重放。
 - POST `/admin/leases` 接收 name、purpose、quota 及可选 models、ttl，兼容 issue、models、limit、ttl。GET `/admin/leases?all=true` 查历史。POST `/admin/leases/revoke` 接收 key、id、name 之一。
+- GET `/admin/audit` 返回 UTC 日期 `today`、今日用量 `today_usage`、累计用量 `total`、累计分模型 `models` 和按请求准入日期升序的 `days`。无记录的日期省略。每日按 `keys`（key_id、name）和 `models` 分组。各层保留输入、输出、缓存读写四项，以账本 `total_tokens` 为准。
+- GET `/admin/audit?key_id=ID` 使用列表 ID 区分同名 Key，返回单 Key 统计和不含密钥的 `lease`，省略每日 keys。无用量时 days、models 为空数组，未知 ID 返回 404。生效 `issued_at`、计划到期 `expires_at` 和首次撤销 `revoked_at` 均为 Unix 秒。v5 新增 `leases.revoked_at`，重复撤销不改写。旧版已撤销记录该值为 null，表示撤销时间未知。
 - GET `/admin/usage?group=day` 按 UTC 日统计，group 可换为 key、model 或 logs（逐次记录），附加 `&key_id=ID` 过滤。各组含 calls、input_tokens、output_tokens、cache_read_tokens、cache_write_tokens 和 total_tokens。OpenAI prompt 中已包含的缓存读取只计一次。仅有总量时保留总量，不推算拆分。
 
 ## 额度与恢复
 
-启动时事务升级 SQLite 至 v3，升级前停服并备份，降级须恢复备份。用量为数据库内累计值。准入时原子检查授权和额度，任一受限范围有在途请求或累计已达上限即返回 429，不发往上游、不新增账本行。上游返回 429 则记录 upstream_429，扣减 0。单次调用的实际用量要到上游响应后才知道，最后一笔可能越过剩余额度，后续请求会被拦截。
+启动时事务升级 SQLite 至 v5，升级前停服并备份，降级须恢复备份。用量为数据库内累计值。准入时原子检查授权和额度，任一受限范围有在途请求或累计已达上限即返回 429，不发往上游、不新增账本行。上游返回 429 则记录 upstream_429，扣减 0。单次调用的实际用量要到上游响应后才知道，最后一笔可能越过剩余额度，后续请求会被拦截。
 
 流式按累计快照结算。请使用支持 usage 的上游，OpenAI 流式请显式传 `"stream_options":{"include_usage":true}`。收到完整用量后断开仍按实结算。上游明确拒绝的请求释放预留。
 

@@ -210,7 +210,7 @@ export function useAdmin(token: string, invalidate: () => void, hideKeys = false
       if (!controller.signal.aborted) {
         active.delete(key)
         setPending(new Map(active))
-        if (target || !active.size) void refresh()
+        if (target || path === 'leases/revoke' || !active.size) void refresh()
       }
     }
   }

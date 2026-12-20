@@ -268,3 +268,22 @@ it('queues independent conflicts and cannot acknowledge the next with an old cal
   expect(result.current.review).toBeUndefined()
   expect(done).not.toHaveBeenCalled()
 })
+
+it('reloads revoked history immediately even while an unrelated probe is pending', async () => {
+  const { result, pending, resolve, fetchMock } = start()
+  await resolve(0, 'current')
+  const channel = { name: 'test', revision: 1 }
+  await act(async () => {
+    void result.current.mutate('channels/probe', channel, vi.fn(), vi.fn())
+    void result.current.mutate('leases/revoke', { id: 'a' }, vi.fn(), vi.fn())
+    pending[4](Response.json({ status: 'revoked' }))
+  })
+  expect(fetchMock.mock.calls[5]?.[0]).toBe('/admin/leases?all=true')
+  await act(async () => {
+    pending[5](Response.json([{ id: 'a', status: 'revoked', used_tokens: 46 }]))
+    pending[6](Response.json([channel]))
+    pending[7](Response.json({ global_limit: null }))
+  })
+  expect(result.current.data?.leases).toEqual([{ id: 'a', status: 'revoked', used_tokens: 46 }])
+  expect(result.current.channelAction('test')).toBe('channels/probe')
+})
