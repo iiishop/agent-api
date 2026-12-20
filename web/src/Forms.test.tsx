@@ -20,6 +20,7 @@ it('distinguishes retained, replaced and explicitly cleared upstream credentials
   const { fill, save, submit, form } = setup({
     kind: 'channels',
     channel: {
+      revision: 1,
       name: 'demo',
       base_url: 'http://localhost:11434',
       type: 'ollama',

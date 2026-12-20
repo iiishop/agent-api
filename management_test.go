@@ -114,8 +114,9 @@ func TestAdminUpgradeV2(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Reconstruct v2 by removing the sole v3 column.
-	_, err = db.Exec(`ALTER TABLE channels DROP COLUMN deleted;
+	// Reconstruct v2 by removing later channel columns.
+	_, err = db.Exec(`ALTER TABLE channels DROP COLUMN revision;
+ ALTER TABLE channels DROP COLUMN deleted;
  PRAGMA user_version=2;
  INSERT INTO channels(name,models,api_key) VALUES('legacy','["m"]','synthetic');
  UPDATE settings SET global_limit=0;`)
@@ -136,5 +137,52 @@ func TestAdminUpgradeV2(t *testing.T) {
 	var erased bool
 	if err := db.QueryRow("SELECT disabled AND deleted AND api_key='' FROM channels WHERE name='legacy'").Scan(&erased); err != nil || !erased {
 		t.Fatal("deleted channel retained credentials")
+	}
+}
+
+func TestChannelRevision(t *testing.T) {
+	h, _ := gateway(t, "openai", func(http.ResponseWriter, *http.Request) {})
+	const path = "/admin/channels"
+	const name = `{"name":"a"}`
+	check := func(body string, revision int) {
+		t.Helper()
+		if !strings.Contains(body, fmt.Sprintf(`"revision":%d`, revision)) {
+			t.Fatalf("expected channel revision %d", revision)
+		}
+	}
+	check(invoke(t, h, path, "admin", "", 200), 1)
+	invoke(t, h, path+"/disable", "admin", name, 200)
+	check(invoke(t, h, path, "admin", "", 200), 1)
+	check(invoke(t, h, path+"/update", "admin", name, 200), 2)
+	invoke(t, h, path+"/delete", "admin", name, 200)
+	check(invoke(t, h, path, "admin", `{"name":"a","models":["m"],"base_url":"http://localhost:1"}`, 201), 3)
+	check(invoke(t, h, path, "admin", "", 200), 3)
+}
+
+func TestUpgradeV3ChannelRevision(t *testing.T) {
+	path := t.TempDir() + "/db"
+	db, err := openStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`ALTER TABLE channels DROP COLUMN revision;
+ PRAGMA user_version=3;
+ INSERT INTO channels(name,models,disabled,deleted) VALUES('live','["m"]',0,0),('gone','[]',1,1);`)
+	db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err = openStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	h := routes(db, "admin", "", time.Now)
+	body := invoke(t, h, "/admin/channels", "admin", "", 200)
+	if !strings.Contains(body, `"revision":1`) || !strings.Contains(body, `"name":"live"`) || strings.Contains(body, "gone") {
+		t.Fatal("incorrect migrated channel list")
+	}
+	if !strings.Contains(invoke(t, h, "/admin/channels", "admin", `{"name":"gone","models":["m"],"base_url":"http://localhost:1"}`, 201), `"revision":2`) {
+		t.Fatal("missing reimport revision")
 	}
 }

@@ -255,24 +255,25 @@ func saveChannel(db *sql.DB, admin string, update bool) http.HandlerFunc {
 		status := 201
 		query := `INSERT INTO channels(models,disabled,type,base_url,api_key,quota,name) VALUES(?,?,?,?,?,?,?)
  ON CONFLICT(name) DO UPDATE SET models=excluded.models,disabled=excluded.disabled,type=excluded.type,
- base_url=excluded.base_url,api_key=excluded.api_key,quota=excluded.quota,deleted=0 WHERE channels.deleted=1`
+ base_url=excluded.base_url,api_key=excluded.api_key,quota=excluded.quota,deleted=0,revision=channels.revision+1 WHERE channels.deleted=1`
 		if update {
 			status = 200
-			query = "UPDATE channels SET models=?,disabled=?,type=?,base_url=?,api_key=?,quota=? WHERE name=? AND deleted=0"
+			query = "UPDATE channels SET models=?,disabled=?,type=?,base_url=?,api_key=?,quota=?,revision=revision+1 WHERE name=? AND deleted=0"
 		}
-		res, err := tx.Exec(query, string(ids), c.Disabled, c.Kind, c.BaseURL, c.APIKey, c.Quota, c.Name)
-		if err != nil {
-			fail(w, 500)
+		var revision int64
+		err = tx.QueryRow(query+" RETURNING revision", string(ids), c.Disabled, c.Kind, c.BaseURL, c.APIKey, c.Quota, c.Name).Scan(&revision)
+		if err == sql.ErrNoRows {
+			fail(w, 409)
 			return
 		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			fail(w, 409)
+		if err != nil {
+			fail(w, 500)
 			return
 		}
 		if tx.Commit() != nil {
 			fail(w, 500)
 			return
 		}
-		reply(w, status, channelInfo{c.channel, c.APIKey != ""})
+		reply(w, status, channelInfo{c.channel, c.APIKey != "", revision})
 	}
 }

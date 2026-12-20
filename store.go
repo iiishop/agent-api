@@ -127,7 +127,13 @@ func migrate(db *sql.DB) error {
  PRAGMA user_version=3;`); err != nil {
 			return err
 		}
-	} else if version != 3 {
+	}
+	if version >= 0 && version <= 3 {
+		if _, err := tx.Exec(`ALTER TABLE channels ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;
+ PRAGMA user_version=4;`); err != nil {
+			return err
+		}
+	} else if version != 4 {
 		return errors.New("unknown database version")
 	}
 	if _, err := tx.Exec("CREATE INDEX IF NOT EXISTS usage_reserved ON usage_logs(lease_hash,channel) WHERE " + reservedUsage); err != nil {
@@ -177,7 +183,8 @@ type channelInput struct {
 }
 type channelInfo struct {
 	channel
-	HasAPIKey bool `json:"has_api_key"`
+	HasAPIKey bool  `json:"has_api_key"`
+	Revision  int64 `json:"revision"`
 }
 
 func (c *channelInput) validate() bool {

@@ -114,7 +114,7 @@ it.each([200, 502])('keeps a probe locked across navigation and releases it on %
     if (path === '/admin/leases?all=true') return Response.json([])
     if (path === '/admin/channels')
       return Response.json([
-        { name: 'demo', models: ['alpha'], type: 'ollama', base_url: 'http://localhost:11434', disabled },
+        { name: 'demo', revision: 1, models: ['alpha'], type: 'ollama', base_url: 'http://localhost:11434', disabled },
       ])
     if (init.method === 'POST') writes.push(path)
     if (path.endsWith('/probe'))
@@ -196,3 +196,53 @@ it('reserves both copy targets while returning from history and labels the copie
   await screen.findByText('已复制 URL')
   expect(writeText).toHaveBeenCalledExactlyOnceWith('http://localhost/v1')
 })
+
+it.each(['removed', 'late success', 'late failure', 'replaced'])(
+  'discards a previous channel probe after same-name reimport (%s)',
+  async (scenario) => {
+    const channel = { name: 'demo', type: 'ollama', base_url: 'http://localhost:11434', models: ['a'], revision: 1 }
+    let rows = [channel]
+    let finish!: (response: Response) => void
+    vi.stubGlobal('fetch', async (path: string) => {
+      if (path.endsWith('/probe')) return new Promise<Response>((resolve) => { finish = resolve })
+      if (path === '/admin/channels') return Response.json(rows)
+      if (path === '/admin/leases?all=true') return Response.json([])
+      return Response.json({ status: 'ok', global_limit: null })
+    })
+    render(<App />)
+    const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }))
+    click('上游渠道')
+    fireEvent.change(screen.getByLabelText('管理员令牌'), { target: { value: 'synthetic' } })
+    click('授权管理')
+    await screen.findByText('demo')
+    click('测活 · demo')
+    if (!scenario.startsWith('late')) {
+      await act(async () => { finish(Response.json({})) })
+      click('API Key')
+      await act(async () => { click('上游渠道') })
+      screen.getByText(/可达 · 耗时/)
+    }
+    if (scenario !== 'replaced') {
+      rows = []
+      await act(async () => { click('刷新') })
+      screen.getByText(/尚未配置渠道/)
+    }
+    rows = [{ ...channel, revision: scenario === 'replaced' ? 2 : 1 }]
+    await act(async () => { click('刷新') })
+    if (scenario.startsWith('late')) {
+      const stale = finish
+      click('测活 · demo')
+      expect(finish).not.toBe(stale)
+      await act(async () => {
+        stale(Response.json({}, { status: scenario === 'late failure' ? 502 : 200 }))
+      })
+      screen.getByText('未测活')
+      screen.getByText('检测')
+      await act(async () => { finish(Response.json({}, { status: 502 })) })
+      screen.getByText(/测活失败/)
+      return
+    }
+    screen.getByText('未测活')
+    expect((screen.getByRole('button', { name: '测活 · demo' }) as HTMLButtonElement).disabled).toBe(false)
+  },
+)

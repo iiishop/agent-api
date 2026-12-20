@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { admin, AdminError, currentLease, type Action, type Channel, type Lease } from './admin'
+import { admin, AdminError, channelTarget, currentLease, type Action, type Channel, type Lease } from './admin'
 
 interface Snapshot {
   leases: Lease[]
@@ -42,7 +42,7 @@ export function useAdmin(token: string, invalidate: () => void, hideKeys = false
   const [data, setData] = useState<Snapshot>()
   const [failed, setFailed] = useState(false)
   const [loading, setLoading] = useState(false)
-  const writes = useRef(new Map<string, { controller: AbortController, path: Action }>())
+  const writes = useRef(new Map<string, { controller: AbortController, path: Action, target?: string }>())
   const [pending, setPending] = useState(() => new Map(writes.current))
   const conceal = useRef(hideKeys)
   useLayoutEffect(() => {
@@ -81,6 +81,16 @@ export function useAdmin(token: string, invalidate: () => void, hideKeys = false
       ])
       if (signal.aborted) return
       if (!Array.isArray(leases) || !Array.isArray(channels)) throw new Error()
+      // A probe can outlive its row across tabs. Retire it before publishing
+      // the new list so even a transport that ignores abort cannot report back.
+      const active = writes.current
+      for (const [key, write] of active) {
+        if (write.target && !channels.some(row => channelTarget(row) === write.target)) {
+          write.controller.abort()
+          active.delete(key)
+          setPending(new Map(active))
+        }
+      }
       const snapshot = expire({ leases, channels, limit: settings?.global_limit })
       const visible = conceal.current ? withoutKeys(snapshot) : snapshot
       setData(visible)
@@ -142,7 +152,9 @@ export function useAdmin(token: string, invalidate: () => void, hideKeys = false
     read.current?.abort()
     setLoading(false)
     const controller = new AbortController()
-    active.set(key, { controller, path })
+    const probing = path === 'channels/probe' && 'name' in body
+      ? data?.channels.find(row => row.name === body.name) : undefined
+    active.set(key, { controller, path, target: probing && channelTarget(probing) })
     setPending(new Map(active))
     try {
       const result = await admin<unknown>(token, controller.signal, path, body)

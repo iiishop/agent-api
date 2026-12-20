@@ -78,6 +78,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 - 以下管理接口仅接受管理员 Bearer。GET/POST `/admin/channels` 支持 name、models 和可选 disabled、type、base_url、quota、api_key（仅写）。POST `/admin/channels/{enable|disable|probe}` 接收 name。GET/POST `/admin/settings` 读取或设置 global_limit，null 表示不限，0 禁止调用。
 - POST `/admin/channels/update` 按 name 更新，未传字段保留，quota 传 null 取消上限。api_key 留空保留，传 null 清除，传非空值替换。已有凭据时修改地址必须重新提供或显式清除凭据，否则返回 400 api_key_required。导入和更新遇到自身地址或自身 Key 时分别返回 400 `{"error":"self_url"}` 或 `{"error":"self_key"}`。
 - POST `/admin/channels/delete` 接收 name，清空渠道凭据并停止接收新请求，保留在途结算和审计。同名重新导入沿用累计用量。
+- 渠道列表与保存回执中的 `revision` 是该名称下的配置版本。更新或同名重导会递增，单独启停不变。管理台刷新后只保留同版本的测活结果。
 - POST `/admin/leases` 接收 name、purpose、quota 及可选 models、ttl，兼容 issue、models、limit、ttl。GET `/admin/leases?all=true` 查历史。POST `/admin/leases/revoke` 接收 key、id、name 之一。
 - GET `/admin/usage?group=day` 按 UTC 日统计，group 可换为 key、model 或 logs（逐次记录），附加 `&key_id=ID` 过滤。各组含 calls、input_tokens、output_tokens、cache_read_tokens、cache_write_tokens 和 total_tokens。OpenAI prompt 中已包含的缓存读取只计一次。仅有总量时保留总量，不推算拆分。
 

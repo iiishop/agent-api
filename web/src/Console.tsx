@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import { Icon, Refresh } from './Icon'
-import { type Action, describeError } from './admin'
+import { type Action, channelTarget, describeError } from './admin'
 import { useAdmin } from './useAdmin'
 import { type Edit, Editor, editTitle, Panel } from './Forms'
 import { Copy, LeaseList, timestamp } from './Leases'
-import { ChannelList, quota, type ProbeResult } from './Channels'
+import { ChannelList, quota } from './Channels'
 
 type Modal =
   | Edit
@@ -34,16 +34,17 @@ export function Console({
   const [modal, setModal] = useState<Modal>()
   const [error, setError] = useState('')
   const [message, setMessage] = useState('')
-  const [probes, setProbes] = useState(new Map<string, ProbeResult>())
-  function recordProbe(name: string, result?: ProbeResult) {
-    setProbes((previous) => {
-      const next = new Map(previous)
-      if (result) next.set(name, result)
-      else next.delete(name)
-      return next
-    })
+  const [probes, setProbes] = useState(new Map<string, string>())
+  function recordProbe(target: string, message: string) {
+    setProbes((previous) => new Map(previous).set(target, message))
   }
-  const [channelRevision, setChannelRevision] = useState<Record<string, number>>({})
+  useEffect(() => {
+    const targets = new Set(data?.channels.map(channelTarget))
+    setProbes((previous) => {
+      const next = new Map([...previous].filter(([target]) => targets.has(target)))
+      return next.size === previous.size ? previous : next
+    })
+  }, [data?.channels])
   const [sync, setSync] = useState('')
   const syncId = useRef(0)
   useEffect(() => {
@@ -81,11 +82,6 @@ export function Console({
           open({ kind: 'created', id: created.id })
         } else {
           open()
-          if ((path === 'channels/update' || path === 'channels/delete') && 'name' in body) {
-            recordProbe(String(body.name))
-            const name = String(body.name)
-            setChannelRevision((previous) => ({ ...previous, [name]: (previous[name] ?? 0) + 1 }))
-          }
           if (path === 'leases/revoke' || path === 'channels/delete')
             requestAnimationFrame(() => document.querySelector('h1')?.focus())
           setMessage(
@@ -290,7 +286,6 @@ export function Console({
             channelAction={channelAction}
             probes={probes}
             recordProbe={recordProbe}
-            revisions={channelRevision}
             disabled={failed}
             mutate={mutate}
             edit={(channel) => open({ kind: 'channels', channel })}

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { describeError, type Channel } from './admin'
+import { channelTarget, describeError, type Channel } from './admin'
 import type { useAdmin } from './useAdmin'
 import { providers } from './Forms'
 import { Icon } from './Icon'
@@ -8,11 +8,9 @@ export function quota(value?: number | null) {
   return value == null ? '不限' : value === 0 ? '0 · 禁止调用' : value.toLocaleString() + ' token'
 }
 
-export type ProbeResult = { target: string; message: string }
-
 type Actions = {
-  probes: Map<string, ProbeResult>
-  recordProbe: (name: string, result: ProbeResult) => void
+  probes: Map<string, string>
+  recordProbe: (target: string, message: string) => void
   channelAction: ReturnType<typeof useAdmin>['channelAction']
   disabled: boolean
   edit: (channel: Channel) => void
@@ -30,10 +28,9 @@ function ChannelRow({
   recordProbe,
   channelAction,
 }: Actions & { row: Channel }) {
-  const target = JSON.stringify([row.type, row.base_url, row.has_api_key, row.models])
-  const previous = probes.get(row.name)
-  const probe = previous?.target === target ? previous.message : undefined
-  const report = (message: string) => recordProbe(row.name, { target, message })
+  const target = channelTarget(row)
+  const probe = probes.get(target)
+  const report = (message: string) => recordProbe(target, message)
   const [feedback, setFeedback] = useState('')
   const action = channelAction(row.name)
   const testing = action === 'channels/probe'
@@ -131,11 +128,7 @@ function ChannelRow({
   )
 }
 
-export function ChannelList({
-  rows,
-  revisions,
-  ...actions
-}: Actions & { rows: Channel[]; revisions: Record<string, number> }) {
+export function ChannelList({ rows, ...actions }: Actions & { rows: Channel[] }) {
   return (
     <>
       <div className="bar tools">
@@ -155,18 +148,7 @@ export function ChannelList({
               <div>操作</div>
             </div>
             {rows.map((row) => (
-              <ChannelRow
-                key={JSON.stringify([
-                  row.name,
-                  row.base_url,
-                  row.type,
-                  row.has_api_key,
-                  row.models,
-                  revisions[row.name],
-                ])}
-                row={row}
-                {...actions}
-              />
+              <ChannelRow key={channelTarget(row)} row={row} {...actions} />
             ))}
           </>
         )}

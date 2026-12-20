@@ -88,7 +88,7 @@ func routes(db *sql.DB, admin, dist string, now func() time.Time) http.Handler {
 	manage.HandleFunc("POST /admin/channels", saveChannel(db, admin, false))
 	manage.HandleFunc("POST /admin/channels/update", saveChannel(db, admin, true))
 	manage.HandleFunc("GET /admin/channels", func(w http.ResponseWriter, r *http.Request) {
-		rows, err := db.Query("SELECT name,models,disabled,type,base_url,api_key<>'',quota FROM channels WHERE deleted=0 ORDER BY name")
+		rows, err := db.Query("SELECT name,models,disabled,type,base_url,api_key<>'',quota,revision FROM channels WHERE deleted=0 ORDER BY name")
 		if err != nil {
 			fail(w, 500)
 			return
@@ -98,7 +98,7 @@ func routes(db *sql.DB, admin, dist string, now func() time.Time) http.Handler {
 		for rows.Next() {
 			var c channelInfo
 			var raw []byte
-			if rows.Scan(&c.Name, &raw, &c.Disabled, &c.Kind, &c.BaseURL, &c.HasAPIKey, &c.Quota) != nil || json.Unmarshal(raw, &c.Models) != nil {
+			if rows.Scan(&c.Name, &raw, &c.Disabled, &c.Kind, &c.BaseURL, &c.HasAPIKey, &c.Quota, &c.Revision) != nil || json.Unmarshal(raw, &c.Models) != nil {
 				fail(w, 500)
 				return
 			}

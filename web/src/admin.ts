@@ -14,6 +14,7 @@ export interface Lease {
 }
 
 export interface Channel {
+  revision: number
   name: string
   models: string[]
   type: 'openai' | 'anthropic' | 'ollama' | 'llama_server'
@@ -21,6 +22,10 @@ export interface Channel {
   has_api_key: boolean
   quota?: number | null
   disabled: boolean
+}
+
+export function channelTarget(row: Channel) {
+  return JSON.stringify([row.name, row.revision])
 }
 
 export type Action = 'leases' | 'leases/revoke' | 'channels' | 'settings'
