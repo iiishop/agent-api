@@ -75,13 +75,15 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 ## 接口与 Web
 
 - GET `/healthz` 公开返回运行状态。GET `/v1/models` 只接受租约 Bearer，返回启用渠道和白名单的交集，去重排序。无效、到期或已吊销返回 401。
-- 以下管理接口仅接受管理员 Bearer。GET/POST `/admin/channels` 支持 name、models 和可选 disabled、type、base_url、quota、api_key（仅写）。POST `/admin/channels/{enable|disable|probe}` 接收 name。POST `/admin/settings` 接收 global_limit。
+- 以下管理接口仅接受管理员 Bearer。GET/POST `/admin/channels` 支持 name、models 和可选 disabled、type、base_url、quota、api_key（仅写）。POST `/admin/channels/{enable|disable|probe}` 接收 name。GET/POST `/admin/settings` 读取或设置 global_limit，null 表示不限，0 禁止调用。
+- POST `/admin/channels/update` 按 name 更新，未传字段保留，quota 传 null 取消上限。api_key 留空保留，传 null 清除，传非空值替换。已有凭据时修改地址必须重新提供或显式清除凭据，否则返回 400 api_key_required。导入和更新遇到自身地址或自身 Key 时分别返回 400 `{"error":"self_url"}` 或 `{"error":"self_key"}`。
+- POST `/admin/channels/delete` 接收 name，清空渠道凭据并停止接收新请求，保留在途结算和审计。同名重新导入沿用累计用量。
 - POST `/admin/leases` 接收 name、purpose、quota 及可选 models、ttl，兼容 issue、models、limit、ttl。GET `/admin/leases?all=true` 查历史。POST `/admin/leases/revoke` 接收 key、id、name 之一。
 - GET `/admin/usage?group=day` 按 UTC 日统计，group 可换为 key、model 或 logs（逐次记录），附加 `&key_id=ID` 过滤。各组含 calls、input_tokens、output_tokens、cache_read_tokens、cache_write_tokens 和 total_tokens。OpenAI prompt 中已包含的缓存读取只计一次。仅有总量时保留总量，不推算拆分。
 
 ## 额度与恢复
 
-启动时事务升级 SQLite 至 v2，升级前停服并备份，降级须恢复备份。用量为数据库内累计值。准入时原子检查授权和额度，任一受限范围有在途请求或累计已达上限即返回 429，不发往上游、不新增账本行。上游返回 429 则记录 upstream_429，扣减 0。单次调用的实际用量要到上游响应后才知道，最后一笔可能越过剩余额度，后续请求会被拦截。
+启动时事务升级 SQLite 至 v3，升级前停服并备份，降级须恢复备份。用量为数据库内累计值。准入时原子检查授权和额度，任一受限范围有在途请求或累计已达上限即返回 429，不发往上游、不新增账本行。上游返回 429 则记录 upstream_429，扣减 0。单次调用的实际用量要到上游响应后才知道，最后一笔可能越过剩余额度，后续请求会被拦截。
 
 流式按累计快照结算。请使用支持 usage 的上游，OpenAI 流式请显式传 `"stream_options":{"include_usage":true}`。收到完整用量后断开仍按实结算。上游明确拒绝的请求释放预留。
 

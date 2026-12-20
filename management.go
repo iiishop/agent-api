@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"net"
 	"net/http"
 	"net/url"
@@ -19,12 +20,16 @@ func listener(r *http.Request) string {
 	return defaultAddr
 }
 func selfURL(r *http.Request, base string) bool {
+	return channelURLError(r, base) != ""
+}
+
+func channelURLError(r *http.Request, base string) string {
 	if base == "" {
-		return false
+		return ""
 	}
 	u, err := url.Parse(base)
-	if err != nil {
-		return true
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return "invalid_url"
 	}
 	_, port, _ := net.SplitHostPort(listener(r))
 	own, _ := strconv.Atoi(port)
@@ -37,39 +42,48 @@ func selfURL(r *http.Request, base string) bool {
 	}
 	n, err := strconv.Atoi(p)
 	if err != nil || n < 1 || n > 65535 {
-		return true
+		return "invalid_url"
 	}
 	if n != own {
-		return false
+		return ""
 	}
 	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
-		return true
+		return "self_url"
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()
 	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 	if err != nil || len(ips) == 0 {
-		return true
+		return "invalid_url"
 	}
 	for _, ip := range ips {
 		if ip.IP.IsLoopback() || ip.IP.IsUnspecified() {
-			return true
+			return "self_url"
 		}
 	}
-	return false
+	return ""
 }
 
 func channelActions(mux *http.ServeMux, db *sql.DB) {
+	mux.HandleFunc("GET /admin/settings", func(w http.ResponseWriter, r *http.Request) {
+		var limit *int64
+		if db.QueryRow("SELECT global_limit FROM settings WHERE id=1").Scan(&limit) != nil {
+			fail(w, 500)
+			return
+		}
+		reply(w, 200, map[string]*int64{"global_limit": limit})
+	})
 	mux.HandleFunc("POST /admin/settings", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
-			Limit *int64 `json:"global_limit"`
+			Limit json.RawMessage `json:"global_limit"`
 		}
-		if !decode(w, r, &in) || in.Limit == nil || *in.Limit < 0 {
+		var limit *int64
+		if !decode(w, r, &in) || json.Unmarshal(in.Limit, &limit) != nil || (limit != nil && *limit < 0) {
 			fail(w, 400)
 			return
 		}
-		if _, err := db.Exec("UPDATE settings SET global_limit=? WHERE id=1", *in.Limit); err != nil {
+		if _, err := db.Exec("UPDATE settings SET global_limit=? WHERE id=1", limit); err != nil {
 			fail(w, 500)
 			return
 		}
@@ -85,8 +99,13 @@ func channelActions(mux *http.ServeMux, db *sql.DB) {
 		}
 		action := r.PathValue("action")
 		switch action {
-		case "disable", "enable":
-			res, err := db.Exec("UPDATE channels SET disabled=? WHERE name=?", action == "disable", in.Name)
+		case "disable", "enable", "delete":
+			// Keep the FK target for settled and in-flight usage, but erase configuration.
+			query := "UPDATE channels SET disabled=? WHERE name=? AND deleted=0"
+			if action == "delete" {
+				query = "UPDATE channels SET disabled=?,deleted=1,api_key='',base_url='',models='[]',quota=NULL WHERE name=? AND deleted=0"
+			}
+			res, err := db.Exec(query, action != "enable", in.Name)
 			if err != nil {
 				fail(w, 500)
 				return
@@ -97,7 +116,7 @@ func channelActions(mux *http.ServeMux, db *sql.DB) {
 			}
 		case "probe":
 			var d upstream
-			err := db.QueryRow("SELECT type,base_url,api_key FROM channels WHERE name=?", in.Name).Scan(&d.kind, &d.base, &d.key)
+			err := db.QueryRow("SELECT type,base_url,api_key FROM channels WHERE name=? AND deleted=0", in.Name).Scan(&d.kind, &d.base, &d.key)
 			if err == sql.ErrNoRows {
 				fail(w, 404)
 				return
@@ -134,4 +153,126 @@ func channelActions(mux *http.ServeMux, db *sql.DB) {
 		}
 		reply(w, 200, map[string]string{"name": in.Name, "action": action, "status": "ok"})
 	})
+}
+
+// Raw fields distinguish omission (retain the stored value) from null (clear).
+type channelChange struct {
+	Name     string          `json:"name"`
+	Kind     *string         `json:"type"`
+	BaseURL  *string         `json:"base_url"`
+	Models   *[]string       `json:"models"`
+	Disabled *bool           `json:"disabled"`
+	APIKey   json.RawMessage `json:"api_key"`
+	Quota    json.RawMessage `json:"quota"`
+}
+
+func saveChannel(db *sql.DB, admin string, update bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var in channelChange
+		if !decode(w, r, &in) || !valid(in.Name) {
+			fail(w, 400)
+			return
+		}
+		if in.BaseURL != nil {
+			if reason := channelURLError(r, *in.BaseURL); reason != "" {
+				reply(w, 400, map[string]string{"error": reason})
+				return
+			}
+		}
+		var replacement *string
+		if in.APIKey != nil {
+			if json.Unmarshal(in.APIKey, &replacement) != nil {
+				fail(w, 400)
+				return
+			}
+			if replacement != nil && *replacement == "" {
+				in.APIKey = nil
+			}
+		}
+		tx, err := db.Begin()
+		if err != nil {
+			fail(w, 500)
+			return
+		}
+		defer tx.Rollback()
+		var c channelInput
+		c.Name = in.Name
+		if update {
+			var models []byte
+			err = tx.QueryRow("SELECT models,disabled,type,base_url,api_key,quota FROM channels WHERE name=? AND deleted=0", in.Name).Scan(&models, &c.Disabled, &c.Kind, &c.BaseURL, &c.APIKey, &c.Quota)
+			if err == sql.ErrNoRows {
+				fail(w, 404)
+				return
+			}
+			if err != nil || json.Unmarshal(models, &c.Models) != nil {
+				fail(w, 500)
+				return
+			}
+		}
+		if in.Kind != nil {
+			c.Kind = *in.Kind
+		}
+		if in.Models != nil {
+			c.Models = *in.Models
+		}
+		if in.Disabled != nil {
+			c.Disabled = *in.Disabled
+		}
+		if in.Quota != nil && json.Unmarshal(in.Quota, &c.Quota) != nil {
+			fail(w, 400)
+			return
+		}
+		if in.BaseURL != nil {
+			// Do not silently forward a stored credential to a different endpoint.
+			if c.APIKey != "" && in.APIKey == nil && strings.TrimRight(*in.BaseURL, "/") != c.BaseURL {
+				reply(w, 400, map[string]string{"error": "api_key_required"})
+				return
+			}
+			c.BaseURL = *in.BaseURL
+		}
+		if in.APIKey != nil {
+			c.APIKey = ""
+			if replacement != nil {
+				c.APIKey = *replacement
+			}
+		}
+		if c.APIKey != "" {
+			var issued bool
+			if tx.QueryRow("SELECT EXISTS(SELECT 1 FROM leases WHERE key_hash=?)", digest(c.APIKey)).Scan(&issued) != nil {
+				fail(w, 500)
+				return
+			}
+			if issued || c.APIKey == admin || strings.HasPrefix(c.APIKey, "lease_") {
+				reply(w, 400, map[string]string{"error": "self_key"})
+				return
+			}
+		}
+		if !c.validate() {
+			fail(w, 400)
+			return
+		}
+		ids, _ := json.Marshal(c.Models)
+		status := 201
+		query := `INSERT INTO channels(models,disabled,type,base_url,api_key,quota,name) VALUES(?,?,?,?,?,?,?)
+ ON CONFLICT(name) DO UPDATE SET models=excluded.models,disabled=excluded.disabled,type=excluded.type,
+ base_url=excluded.base_url,api_key=excluded.api_key,quota=excluded.quota,deleted=0 WHERE channels.deleted=1`
+		if update {
+			status = 200
+			query = "UPDATE channels SET models=?,disabled=?,type=?,base_url=?,api_key=?,quota=? WHERE name=? AND deleted=0"
+		}
+		res, err := tx.Exec(query, string(ids), c.Disabled, c.Kind, c.BaseURL, c.APIKey, c.Quota, c.Name)
+		if err != nil {
+			fail(w, 500)
+			return
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			fail(w, 409)
+			return
+		}
+		if tx.Commit() != nil {
+			fail(w, 500)
+			return
+		}
+		reply(w, status, channelInfo{c.channel, c.APIKey != ""})
+	}
 }

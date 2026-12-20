@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"modernc.org/sqlite"
+	_ "modernc.org/sqlite"
 )
 
 const schema = `
@@ -121,7 +121,13 @@ func migrate(db *sql.DB) error {
 		if err != nil {
 			return err
 		}
-	} else if version != 2 {
+	}
+	if version >= 0 && version <= 2 {
+		if _, err := tx.Exec(`ALTER TABLE channels ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0 CHECK(deleted IN (0,1) AND (deleted=0 OR disabled=1));
+ PRAGMA user_version=3;`); err != nil {
+			return err
+		}
+	} else if version != 3 {
 		return errors.New("unknown database version")
 	}
 	if _, err := tx.Exec("CREATE INDEX IF NOT EXISTS usage_reserved ON usage_logs(lease_hash,channel) WHERE " + reservedUsage); err != nil {
@@ -159,11 +165,6 @@ func validModels(ids []string) bool {
 }
 
 func digest(key string) []byte { sum := sha256.Sum256([]byte(key)); return sum[:] }
-
-func duplicate(err error) bool {
-	var e *sqlite.Error
-	return errors.As(err, &e) && e.Code() == 1555 // SQLITE_CONSTRAINT_PRIMARYKEY
-}
 
 type model struct {
 	ID     string `json:"id"`
