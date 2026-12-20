@@ -1,5 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { admin, AdminError, channelTarget, currentLease, describeError, type Action, type Channel, type Lease } from './admin'
+import { admin, AdminError, channelTarget, currentLease, type Action, type Channel, type Lease } from './admin'
+
+export interface ChannelConflict {
+  name: string
+  revision: number
+  action: '启用' | '禁用' | '测活'
+  removed: boolean
+}
 
 interface Snapshot {
   leases: Lease[]
@@ -42,9 +49,15 @@ function applyResult(data: Snapshot, path: Action, body: object, result: unknown
 
 export function useAdmin(token: string, invalidate: () => void, hideKeys = false) {
   const [data, setData] = useState<Snapshot>()
-  const [channelNotice, setChannelNotice] = useState('')
-  const [failed, setFailed] = useState(false)
   const [loading, setLoading] = useState(false)
+  // Reviews survive row replacement and refreshes. Concurrent conflicts are
+  // acknowledged individually, never by the completion of another request.
+  const [reviews, setReviews] = useState<ChannelConflict[]>([])
+  const review = reviews[0]
+  const acknowledge = () => {
+    if (!loading && review) setReviews(queue => queue[0] === review ? queue.slice(1) : queue)
+  }
+  const [failed, setFailed] = useState(false)
   const writes = useRef(new Map<string, { controller: AbortController, path: Action, target?: string }>())
   const [pending, setPending] = useState(() => new Map(writes.current))
   const conceal = useRef(hideKeys)
@@ -151,11 +164,12 @@ export function useAdmin(token: string, invalidate: () => void, hideKeys = false
     failure: (error: unknown) => void) {
     const key = path.startsWith('channels') && 'name' in body ? 'channel:' + body.name : path
     const active = writes.current
-    if (active.has(key) || failed) return
+    if (active.has(key) || failed || review) return
     read.current?.abort()
     setLoading(false)
     const controller = new AbortController()
     let target: string | undefined
+    let inline: Omit<ChannelConflict, 'removed'> | undefined
     if (path.startsWith('channels/')) {
       if (!('name' in body) || typeof body.name !== 'string' ||
           !('revision' in body) || typeof body.revision !== 'number' ||
@@ -164,9 +178,13 @@ export function useAdmin(token: string, invalidate: () => void, hideKeys = false
         void refresh()
         return
       }
-      target = channelTarget({ name: body.name, revision: body.revision })
+      const identity = { name: body.name, revision: body.revision }
+      target = channelTarget(identity)
+      if (path === 'channels/enable' || path === 'channels/disable' || path === 'channels/probe') {
+        const action = path === 'channels/probe' ? '测活' : path === 'channels/enable' ? '启用' : '禁用'
+        inline = { ...identity, action }
+      }
     }
-    if (path.startsWith('channels')) setChannelNotice('')
     active.set(key, { controller, path, target })
     setPending(new Map(active))
     try {
@@ -177,9 +195,12 @@ export function useAdmin(token: string, invalidate: () => void, hideKeys = false
       success(path === 'leases' ? currentLease(result as Lease) : undefined)
     } catch (error) {
       if (controller.signal.aborted || denied(error)) return
-      if (target && error instanceof AdminError && (error.status === 404 || error.code === 'channel_changed')) {
+      if (target && error instanceof AdminError && (error.status === 404 || error.status === 409)) {
         read.current?.abort()
-        setChannelNotice(('name' in body ? body.name + ' · ' : '') + describeError(error, path))
+        if (inline) {
+          const conflict = { ...inline, removed: error.status === 404 }
+          setReviews(queue => [...queue, conflict])
+        }
         // Remove only the rejected revision, even if the follow-up read fails.
         setData(previous => previous && applyResult(previous, 'channels/delete', body, undefined))
       } else {
@@ -194,5 +215,5 @@ export function useAdmin(token: string, invalidate: () => void, hideKeys = false
     }
   }
   const channelAction = (name: string) => pending.get('channel:' + name)?.path
-  return { data, loading, failed, channelNotice, channelAction, writing: pending.size > 0, refresh, mutate }
+  return { data, loading, failed, review, acknowledge, channelAction, writing: pending.size > 0, refresh, mutate }
 }

@@ -13,6 +13,7 @@ type Actions = {
   recordProbe: (target: string, message: string) => void
   channelAction: ReturnType<typeof useAdmin>['channelAction']
   disabled: boolean
+  writing: boolean
   edit: (channel: Channel) => void
   remove: (channel: Channel) => void
   mutate: ReturnType<typeof useAdmin>['mutate']
@@ -21,6 +22,7 @@ type Actions = {
 function ChannelRow({
   row,
   disabled,
+  writing,
   edit,
   remove,
   mutate,
@@ -62,7 +64,7 @@ function ChannelRow({
   const showingResult = feedback === '已启用' || feedback === '已禁用' || feedback === '未确认'
   const toggle = toggling ? '提交中' : showingResult ? feedback : row.disabled ? '启用' : '禁用'
   return (
-    <article className="grid" aria-label={row.name}>
+    <article className="grid" tabIndex={-1} aria-label={row.name}>
       <div>
         <div className="identity">
           <span className={'type c' + i}>
@@ -111,12 +113,12 @@ function ChannelRow({
         >
           {toggle}
         </button>
-        <button disabled={locked} aria-label={'编辑 · ' + row.name} onClick={() => edit(row)}>
+        <button disabled={locked || writing} aria-label={'编辑 · ' + row.name} onClick={() => edit(row)}>
           编辑
         </button>
         <button
           className="link danger"
-          disabled={locked}
+          disabled={locked || writing}
           aria-label={'删除 · ' + row.name}
           onClick={() => remove(row)}
         >

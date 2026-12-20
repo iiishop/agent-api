@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type MouseEventHandler, type ReactNode } from 'react'
 import { Icon } from './Icon'
 import type { Action, Channel } from './admin'
 
@@ -15,8 +15,10 @@ export function Panel({
   close,
   busy,
   sheet = true,
+  onClickCapture,
 }: {
   sheet?: boolean
+  onClickCapture?: MouseEventHandler
   title: string
   children: ReactNode
   close: () => void
@@ -35,6 +37,7 @@ export function Panel({
     <dialog
       className={sheet ? 'sheet' : ''}
       ref={dialog}
+      onClickCapture={onClickCapture}
       aria-labelledby="panel-title"
       onCancel={(event) => {
         event.preventDefault()

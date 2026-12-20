@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from 'react'
 import { Icon, Refresh } from './Icon'
 import { type Action, type Channel, channelTarget, describeError } from './admin'
 import { useAdmin } from './useAdmin'
 import { type Edit, Editor, editTitle, Panel } from './Forms'
 import { Copy, LeaseList, timestamp } from './Leases'
+import { ChannelReview } from './ChannelReview'
 import { ChannelList, quota } from './Channels'
 
 type Modal =
@@ -26,7 +27,7 @@ export function Console({
   checkHealth: () => void
 }) {
   const [audit, setAudit] = useState(false)
-  const { data, loading, failed, writing, channelNotice, channelAction, refresh, mutate } = useAdmin(
+  const { data, loading, failed, writing, review, acknowledge, channelAction, refresh, mutate } = useAdmin(
     token,
     invalidate,
     channels || audit,
@@ -58,7 +59,30 @@ export function Console({
     setMessage('')
     setError('')
   }, [channels, audit])
-  const disabled = failed || writing
+  const disabled = failed || writing || !!review
+  // Retain only the last pointer location, never the DOM node or event.
+  // The next click can land on a newly mounted dialog control.
+  const pointer = useRef<{ x: number; y: number; time: number } | null>(null)
+  function capturePointer(event: MouseEvent) {
+    if (!event.detail) return
+    const last = pointer.current
+    const { clientX: x, clientY: y, timeStamp: time } = event
+    pointer.current = { x, y, time }
+    if (review && last && time - last.time < 500 && Math.hypot(x - last.x, y - last.y) < 32) {
+      event.preventDefault()
+      event.stopPropagation()
+    }
+  }
+  const returnTo = useRef<string | null>(null)
+  useLayoutEffect(() => {
+    if (review || modal || !returnTo.current) return
+    const row = Array.from(document.querySelectorAll<HTMLElement>('.channels article')).find(
+      (node) => node.getAttribute('aria-label') === returnTo.current,
+    )
+    const destination = row ?? document.querySelector('h1')
+    destination?.focus()
+    returnTo.current = null
+  }, [review, modal])
   function open(next?: Modal) {
     setError('')
     setMessage('')
@@ -124,8 +148,28 @@ export function Console({
       <button onClick={reload}>重试</button>
     </div>
   )
-  const close = () => open()
+  function close() {
+    if (modal && 'channel' in modal && modal.channel) returnTo.current = modal.channel.name
+    open()
+  }
   function renderModal() {
+    if (review) {
+      return (
+        <ChannelReview
+          key={channelTarget(review)}
+          conflict={review}
+          capturePointer={capturePointer}
+          current={data?.channels.find((row) => row.name === review.name)}
+          loading={loading}
+          failed={failed}
+          retry={reload}
+          close={() => {
+            returnTo.current = review.name
+            acknowledge()
+          }}
+        />
+      )
+    }
     if (!modal || !data) return
     const props = { close, busy: writing }
     const target = 'channel' in modal ? modal.channel : undefined
@@ -256,12 +300,7 @@ export function Console({
           )}
         </div>
       </div>
-      {!modal && stale}
-      {channels && !modal && channelNotice && (
-        <p role="alert" className="notice warn">
-          {channelNotice}
-        </p>
-      )}
+      {!modal && !review && stale}
       {!modal && error && <p role="alert">{error}</p>}
       {message && (
         <p className="notice" role="status">
@@ -271,7 +310,7 @@ export function Console({
       {!data ? (
         loading && <p role="status">正在读取…</p>
       ) : channels ? (
-        <div className="enter" key="channels">
+        <div className="enter" key="channels" onClickCapture={capturePointer}>
           <div className="panel setting bar">
             <div>
               <b>全局上限</b>　
@@ -296,7 +335,8 @@ export function Console({
             channelAction={channelAction}
             probes={probes}
             recordProbe={recordProbe}
-            disabled={failed}
+            disabled={failed || !!review}
+            writing={writing}
             mutate={mutate}
             edit={(channel) => open({ kind: 'channels', channel })}
             remove={(channel) => open({ kind: 'delete', channel })}

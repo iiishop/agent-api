@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, createEvent, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { App } from './App'
 
@@ -303,8 +303,12 @@ it.each([
     return Response.json({ status: 'ok', global_limit: null })
   })
   const dialog = HTMLDialogElement.prototype
-  dialog.showModal = function () { this.open = true }
-  dialog.close = function () { this.open = false }
+  dialog.showModal = function () {
+    this.open = true
+  }
+  dialog.close = function () {
+    this.open = false
+  }
   try {
     render(<App />)
     const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }))
@@ -329,6 +333,98 @@ it.each([
     click('返回列表')
     if (mode === '404') screen.getByText(/尚未配置渠道/)
     else screen.getByRole('button', { name: '编辑 · demo' })
+  } finally {
+    cleanup()
+    Reflect.deleteProperty(dialog, 'showModal')
+    Reflect.deleteProperty(dialog, 'close')
+  }
+})
+
+it.each([
+  ['启用', 409],
+  ['禁用', 409],
+  ['测活', 409],
+  ['启用', 404],
+  ['禁用', 404],
+  ['测活', 404],
+] as const)('requires explicit review after inline %s receives %i', async (action, status) => {
+  const row = {
+    name: 'demo',
+    revision: 1,
+    models: ['alpha'],
+    disabled: action === '启用',
+    type: 'ollama',
+    base_url: 'http://localhost:11434',
+  }
+  const neighbour = { ...row, name: 'before' }
+  let rows = [neighbour, row]
+  const posts: object[] = []
+  let offline = false
+  vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
+    if (init.method === 'POST') {
+      posts.push(JSON.parse(String(init.body)))
+      if (posts.length > 1) return Response.json({})
+      rows = status === 409 ? [neighbour, { ...row, revision: 2, models: ['beta'] }] : [neighbour]
+      offline = true
+      return Response.json({ error: status === 409 ? 'channel_changed' : 'Not Found' }, { status })
+    }
+    if (path === '/admin/channels') return offline ? new Response(null, { status: 503 }) : Response.json(rows)
+    if (path === '/admin/leases?all=true') return Response.json([])
+    return Response.json({ status: 'ok', global_limit: null })
+  })
+  const dialog = HTMLDialogElement.prototype
+  dialog.showModal = function () {
+    this.open = true
+  }
+  dialog.close = function () {
+    this.open = false
+  }
+  try {
+    render(<App />)
+    const button = (name: string) => screen.getByRole('button', { name }) as HTMLButtonElement
+    fireEvent.click(button('上游渠道'))
+    fireEvent.change(screen.getByLabelText('管理员令牌'), { target: { value: 'synthetic' } })
+    fireEvent.click(button('授权管理'))
+    await screen.findByText('demo')
+    const tap = (label: string, time: number) => {
+      const node = button(label)
+      const event = createEvent.click(node, { detail: 1, clientX: 200, clientY: 601 })
+      Object.defineProperty(event, 'timeStamp', { value: time })
+      fireEvent(node, event)
+    }
+    await act(async () => { tap(action + ' · demo', 1000) })
+    const panel = screen.getByRole('dialog')
+    expect(panel.textContent).toContain('demo')
+    expect(panel.textContent).toContain('未执行')
+    expect(panel.textContent).toContain('读取失败')
+    offline = false
+    await act(async () => {
+      fireEvent.click(button('重试'))
+    })
+    expect(panel.textContent).toContain(status === 409 ? 'beta' : '已移除')
+    const current = status === 409 ? 'demo' : 'before'
+    expect(button(action + ' · ' + current).disabled).toBe(true)
+    tap('已核对，返回列表', 1150)
+    expect(screen.getByRole('dialog')).toBe(panel)
+    fireEvent.click(button(action + ' · ' + current))
+    if (status === 409) rows = [neighbour, { ...row, revision: 3, models: ['gamma'] }]
+    await act(async () => {
+      fireEvent.focus(window)
+    })
+    if (status === 409) expect(panel.textContent).toContain('gamma')
+    expect(posts).toEqual([{ name: 'demo', revision: 1 }])
+    expect(screen.getByRole('dialog')).toBe(panel)
+    fireEvent.click(button('已核对，返回列表'))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(document.activeElement?.tagName).toBe(status === 409 ? 'ARTICLE' : 'H1')
+    expect(posts).toHaveLength(1)
+    await act(async () => {
+      fireEvent.click(button(action + ' · ' + current))
+    })
+    expect(posts).toEqual([
+      { name: 'demo', revision: 1 },
+      { name: current, revision: status === 409 ? 3 : 1 },
+    ])
   } finally {
     cleanup()
     Reflect.deleteProperty(dialog, 'showModal')

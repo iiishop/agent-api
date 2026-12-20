@@ -215,6 +215,56 @@ it.each([
     expect(done).not.toHaveBeenCalled()
     expect(result.current.data?.channels).toEqual([{ name: 'demo', revision: i + 2, disabled: false }])
     expect(result.current.writing).toBe(false)
-    expect(result.current.channelNotice).toBe('')
+    expect(result.current.review).toBeUndefined()
   }
+})
+
+it('keeps review pending across concurrent writes, late reads and polling', async () => {
+  const { result, pending, resolve } = start()
+  await resolve(0, 'sample')
+  const done = vi.fn()
+  act(() => {
+    for (const name of ['a', 'b'])
+      void result.current.mutate('channels/probe', { name, revision: 1 }, done, done)
+  })
+  await act(async () => {
+    pending[3](Response.json({ error: 'channel_changed' }, { status: 409 }))
+  })
+  expect(result.current.review?.name).toBe('a')
+  act(() => result.current.acknowledge())
+  expect(result.current.review?.name).toBe('a')
+  await act(async () => {
+    pending[4](Response.json({}))
+  })
+  expect(done).toHaveBeenCalledOnce()
+  await resolve(8, 'fresh')
+  await resolve(5, 'late')
+  expect(result.current.data?.leases[0].key).toBe('fresh')
+  act(() => vi.advanceTimersByTime(15000))
+  expect(result.current.review?.name).toBe('a')
+  const requests = pending.length
+  act(() => {
+    void result.current.mutate('channels/disable', { name: 'a', revision: 2 }, done, done)
+  })
+  expect(pending).toHaveLength(requests)
+})
+
+it('queues independent conflicts and cannot acknowledge the next with an old callback', async () => {
+  const { result, pending, resolve } = start()
+  await resolve(0, 'sample')
+  const done = vi.fn()
+  act(() => {
+    for (const name of ['a', 'b']) void result.current.mutate('channels/disable', { name, revision: 1 }, done, done)
+  })
+  await act(async () => { pending[3](new Response(null, { status: 409 })) })
+  await act(async () => { pending[4](new Response(null, { status: 404 })) })
+  await resolve(8, 'current')
+  expect(result.current.review?.name).toBe('a')
+  const first = result.current.acknowledge
+  act(first)
+  act(first)
+  expect(result.current.review?.name).toBe('b')
+  act(result.current.acknowledge)
+  expect(result.current.review).toBeUndefined()
+  expect(done).not.toHaveBeenCalled()
 })
