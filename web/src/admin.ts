@@ -1,10 +1,12 @@
+import { isLosslessNumber, parse } from 'lossless-json'
+
 export interface Lease {
   id: string
   name: string
   purpose: string
   models: string[]
-  quota: number
-  used_tokens: number
+  quota: number | bigint
+  used_tokens: number | bigint
   issued_at: number
   expires_at: number
   status: 'active' | 'scheduled' | 'expired' | 'revoked' | 'unresolved' | 'exhausted'
@@ -48,6 +50,13 @@ export async function admin<T>(token: string, signal: AbortSignal,
   if (!response.ok) {
     const detail = [400, 409].includes(response.status) ? await response.json().catch(() => null) : null
     throw new AdminError(response.status, detail?.error)
+  }
+  if (path === 'leases' || path === 'leases?all=true' || path.startsWith('audit?key_id=')) {
+    // Preserve int64 lease counters before JSON rounding can erase the last token.
+    return parse(await response.text(), (key, value) => {
+      if (!isLosslessNumber(value)) return value
+      return key === 'quota' || key === 'used_tokens' ? value.valueOf() : Number(value.value)
+    }) as T
   }
   return response.json()
 }

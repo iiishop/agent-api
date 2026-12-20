@@ -11,10 +11,14 @@ export const statusText = {
   exhausted: '已耗尽',
 }
 
-export function quotaPercent(used: number, quota: number) {
-  const percent = Math.min(100, (100 * used) / quota)
-  const label = used >= quota ? 100 : Math.min(99, Math.round(percent))
-  return { percent, label }
+export function quotaPercent(used: Lease['used_tokens'], quota: Lease['quota']) {
+  if (used >= quota) return { percent: 100, label: 100 }
+  const percent = (100 * Number(used)) / Number(quota)
+  // Round half up using exact integers, even at an int64 rounding boundary.
+  const limit = BigInt(quota)
+  const rounded = (100n * BigInt(used) + limit / 2n) / limit
+  const label = Math.min(99, Number(rounded))
+  return { percent: percent >= 100 ? label : percent, label }
 }
 
 export function timestamp(seconds: number) {
