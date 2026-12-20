@@ -23,7 +23,8 @@ interface Controls {
 }
 
 export function Copy({ row, disabled, verify, field }: Controls & { field: 'key' | 'api_url' }) {
-  const label = field === 'key' ? '复制 Key' : '复制 URL'
+  const object = field === 'key' ? 'Key' : 'URL'
+  const label = '复制 ' + object
   const [feedback, setFeedback] = useState('')
   const generation = useRef(0)
   const timer = useRef<number>(undefined)
@@ -57,22 +58,23 @@ export function Copy({ row, disabled, verify, field }: Controls & { field: 'key'
     }
   }
   const done = feedback === '已复制'
+  const caption = done ? '已复制 ' + object : feedback || label
   return (
     <>
       <button
         className={'copy' + (done ? ' done' : '')}
         aria-live="polite"
-        aria-label={(feedback || label) + ' · ' + row.name + ' ' + row.id}
+        aria-label={caption + ' · ' + row.name + ' ' + row.id}
         disabled={disabled || !row[field]}
         onClick={copy}
       >
         <Icon name={done ? 'check' : 'copy'} />
-        {feedback || label}
+        {caption}
       </button>
       {!disabled && feedback === '手动复制' && row[field] && (
         <div className="manual">
           <label>
-            剪贴板不可用，请手动复制
+            剪贴板不可用，请手动复制 {object}
             <input
               type="text"
               readOnly
@@ -101,6 +103,7 @@ function LeaseRow({
   remove: (id: string) => void
   color: number
 }) {
+  const copyDisabled = disabled || (row.key_available && !row.key)
   const [expanded, setExpanded] = useState(false)
   const id = useId()
   const percent = (row.used_tokens / row.quota) * 100
@@ -169,12 +172,10 @@ function LeaseRow({
                   <br />
                   原值仍有效
                 </small>
-              ) : row.key ? (
-                <Copy row={row} disabled={disabled} verify={verify} field="key" />
               ) : (
-                <small>暂时无法复制 Key</small>
+                <Copy row={row} disabled={copyDisabled} verify={verify} field="key" />
               )}
-              <Copy row={row} disabled={disabled} verify={verify} field="api_url" />
+              <Copy row={row} disabled={copyDisabled} verify={verify} field="api_url" />
               <button
                 className="link danger"
                 aria-label={'撤销 · ' + row.name + ' ' + row.id}

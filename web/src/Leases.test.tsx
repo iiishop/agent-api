@@ -57,7 +57,7 @@ it('resets only the latest success timer and ignores an older clipboard rejectio
   await click()
   await act(async () => fail())
   act(() => vi.advanceTimersByTime(1499))
-  screen.getByText('已复制')
+  screen.getByText('已复制 Key')
   act(() => vi.advanceTimersByTime(1))
   screen.getByText('复制 Key')
   expect(write).toHaveBeenCalledTimes(3)

@@ -62,8 +62,8 @@ function ChannelRow({
     )
   }
   const locked = disabled || !!action
-  const toggle =
-    feedback && feedback !== '可达' && feedback !== '失败' ? feedback : row.disabled ? '启用' : '禁用'
+  const showingResult = feedback === '已启用' || feedback === '已禁用' || feedback === '未确认'
+  const toggle = toggling ? '提交中' : showingResult ? feedback : row.disabled ? '启用' : '禁用'
   return (
     <article className="grid" aria-label={row.name}>
       <div>
@@ -107,12 +107,12 @@ function ChannelRow({
         </button>
         <button
           className="toggle"
-          disabled={locked}
+          disabled={locked || showingResult}
           aria-busy={toggling}
-          aria-label={(row.disabled ? '启用' : '禁用') + ' · ' + row.name}
+          aria-label={toggle + ' · ' + row.name}
           onClick={() => run(false)}
         >
-          {toggling ? '提交中' : toggle}
+          {toggle}
         </button>
         <button disabled={locked} aria-label={'编辑 · ' + row.name} onClick={() => edit(row)}>
           编辑

@@ -1550,3 +1550,18 @@ h1:focus {
     flex: auto;
   }
 }
+
+.act button.copy {
+  min-height: 38px;
+  padding-inline: 3px;
+  gap: 3px;
+  font-size: 0.75rem;
+}
+.act .manual {
+  order: 1;
+}
+@media (max-width: 46rem), (pointer: coarse) {
+  .act button.copy {
+    min-height: 44px;
+  }
+}

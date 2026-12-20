@@ -90,7 +90,7 @@ it('locks stale actions, recovers, and checks for external revocation before cop
   respond(503)
   fireEvent.click(screen.getByRole('button', { name: '刷新' }))
   await screen.findByText('重试')
-  expect(screen.queryByText('复制 Key')).toBeNull()
+  expect((screen.getByText('复制 Key') as HTMLButtonElement).disabled).toBe(true)
   respond(200)
   fireEvent.click(screen.getByText('重试'))
   await waitFor(() => expect(screen.queryByText('重试')).toBeNull())
@@ -142,9 +142,57 @@ it.each([200, 502])('keeps a probe locked across navigation and releases it on %
   })
   expect(controls().filter((button) => button.disabled)).toHaveLength(0)
   screen.getByText(status === 200 ? /可达 · 耗时/ : /测活失败/)
-  click('禁用 · demo')
-  await screen.findByRole('button', { name: '启用 · demo' })
-  click('启用 · demo')
-  await screen.findByRole('button', { name: '禁用 · demo' })
+  vi.useFakeTimers()
+  try {
+    const toggle = screen.getByRole('button', { name: '禁用 · demo' }) as HTMLButtonElement
+    await act(async () => {
+      fireEvent.click(toggle)
+    })
+    expect(toggle.textContent).toBe('已禁用')
+    expect(toggle.disabled).toBe(true)
+    expect(toggle.getAttribute('aria-label')).toBe('已禁用 · demo')
+    act(() => vi.advanceTimersByTime(150))
+    fireEvent.click(toggle)
+    expect(writes).toEqual(['/admin/channels/probe', '/admin/channels/disable'])
+    act(() => vi.advanceTimersByTime(1350))
+    expect(toggle.disabled).toBe(false)
+    expect(toggle.textContent).toBe('启用')
+    await act(async () => {
+      click('启用 · demo')
+    })
+    expect(toggle.disabled).toBe(true)
+    act(() => vi.advanceTimersByTime(1500))
+    screen.getByRole('button', { name: '禁用 · demo' })
+  } finally {
+    vi.useRealTimers()
+  }
   expect(writes).toEqual(['/admin/channels/probe', '/admin/channels/disable', '/admin/channels/enable'])
+})
+
+it('reserves both copy targets while returning from history and labels the copied object', async () => {
+  const { login, mock } = setup()
+  const writeText = vi.fn()
+  vi.stubGlobal('navigator', { clipboard: { writeText } })
+  await login()
+  fireEvent.click(screen.getByRole('button', { name: /历史/ }))
+  await screen.findByText('待对账')
+  let release!: () => void
+  const read = mock.getMockImplementation()!
+  mock.mockImplementationOnce(async (url) => {
+    await new Promise<void>((resolve) => {
+      release = resolve
+    })
+    return read(url)
+  })
+  fireEvent.click(screen.getByRole('button', { name: /有效/ }))
+  const key = screen.getByRole('button', { name: /复制 Key · test-active/ }) as HTMLButtonElement
+  const url = screen.getByRole('button', { name: /复制 URL · test-active/ }) as HTMLButtonElement
+  expect(key.disabled && url.disabled).toBe(true)
+  expect(key.nextElementSibling).toBe(url)
+  await act(async () => release())
+  expect(key.isConnected && url.isConnected).toBe(true)
+  expect(key.disabled || url.disabled).toBe(false)
+  fireEvent.click(url)
+  await screen.findByText('已复制 URL')
+  expect(writeText).toHaveBeenCalledExactlyOnceWith('http://localhost/v1')
 })
