@@ -112,6 +112,7 @@ func routes(db *sql.DB, admin, dist string, now func() time.Time) http.Handler {
 	})
 	leaseRoutes(manage, db, admin, now)
 	channelActions(manage, db)
+	manage.HandleFunc("GET /admin/audit", auditHandler(db, now))
 	manage.HandleFunc("GET /admin/usage", func(w http.ResponseWriter, r *http.Request) { usageReport(db, w, r) })
 	if dist != "" {
 		static := func(w http.ResponseWriter, r *http.Request) {

@@ -119,8 +119,9 @@ func TestAdminUpgradeV2(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Reconstruct v2 by removing later channel columns.
-	_, err = db.Exec(`ALTER TABLE channels DROP COLUMN revision;
+	// Reconstruct v2 by removing later columns.
+	_, err = db.Exec(`ALTER TABLE leases DROP COLUMN revoked_at;
+ ALTER TABLE channels DROP COLUMN revision;
  ALTER TABLE channels DROP COLUMN deleted;
  PRAGMA user_version=2;
  INSERT INTO channels(name,models,api_key) VALUES('legacy','["m"]','synthetic');
@@ -170,7 +171,8 @@ func TestUpgradeV3ChannelRevision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = db.Exec(`ALTER TABLE channels DROP COLUMN revision;
+	_, err = db.Exec(`ALTER TABLE leases DROP COLUMN revoked_at;
+ ALTER TABLE channels DROP COLUMN revision;
  PRAGMA user_version=3;
  INSERT INTO channels(name,models,disabled,deleted) VALUES('live','["m"]',0,0),('gone','[]',1,1);`)
 	db.Close()

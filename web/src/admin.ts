@@ -38,7 +38,7 @@ export class AdminError extends Error {
 }
 
 export async function admin<T>(token: string, signal: AbortSignal,
-  path: Action | 'leases?all=true', body?: object): Promise<T> {
+  path: Action | 'leases?all=true' | 'audit' | `audit?key_id=${string}`, body?: object): Promise<T> {
   const response = await fetch('/admin/' + path, {
     method: body ? 'POST' : 'GET', mode: 'same-origin', redirect: 'error',
     credentials: 'omit', cache: 'no-store', signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
