@@ -74,6 +74,8 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 
 ## 接口与 Web
 
+管理授权后打开「Token 审计」，可按 UTC 日查看今日与七天用量。悬停、轻触或用方向键选择日期，点击或按回车固定，Esc 解除。切换 Key 和模型视角可核对同一范围的归因，通过「前七天」继续追溯。点击贡献行名称或有效、历史列表中的「用量详情」查看单 Key 累计及逐日模型明细。只有总量时四项显示「—」。外部调用或撤销后点击刷新。
+
 - GET `/healthz` 公开返回运行状态。GET `/v1/models` 只接受租约 Bearer，返回启用渠道和白名单的交集，去重排序。成功响应头 `X-Lease-Expires-At-Ms` 提供当前租约到期时间（Unix 毫秒），供独立模型查询页到期清空。无效、到期或已吊销返回 401。
 - 以下管理接口仅接受管理员 Bearer。GET/POST `/admin/channels` 支持 name、models 和可选 disabled、type、base_url、quota、api_key（仅写）。GET/POST `/admin/settings` 读取或设置 global_limit，null 表示不限，0 禁止调用。
 - POST `/admin/channels/update` 按 name 和 revision 更新，未传字段保留，quota 传 null 取消上限。api_key 留空保留，传 null 清除，传非空值替换。已有凭据时修改地址必须重新提供或显式清除凭据，否则返回 400 api_key_required。导入和更新遇到自身地址或自身 Key 时分别返回 400 `{"error":"self_url"}` 或 `{"error":"self_key"}`。

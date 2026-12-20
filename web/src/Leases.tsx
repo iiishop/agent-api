@@ -2,7 +2,7 @@ import { useLayoutEffect, useId, useRef, useState } from 'react'
 import { currentLease, type Lease } from './admin'
 import { Icon } from './Icon'
 
-const statusText = {
+export const statusText = {
   active: '有效',
   expired: '已到期',
   revoked: '已撤销',
@@ -98,13 +98,18 @@ function LeaseRow({
   verify,
   remove,
   color,
+  expanded,
+  toggle,
+  inspect,
 }: Controls & {
   audit: boolean
   remove: (id: string) => void
   color: number
+  expanded: boolean
+  toggle: () => void
+  inspect: (id: string) => void
 }) {
   const copyDisabled = disabled || (row.key_available && !row.key)
-  const [expanded, setExpanded] = useState(false)
   const id = useId()
   const percent = (row.used_tokens / row.quota) * 100
   return (
@@ -120,7 +125,7 @@ function LeaseRow({
               aria-controls={id}
               aria-expanded={expanded}
               title="查看模型与 ID"
-              onClick={() => setExpanded(!expanded)}
+              onClick={toggle}
             >
               <b className="name">{row.name}</b>
               <Icon name="chev" />
@@ -157,6 +162,16 @@ function LeaseRow({
           <div className={percent >= 90 ? 'meter hot' : 'meter'}>
             <div style={{ width: Math.min(100, percent) + '%' }} />
           </div>
+          <button
+            className="jump"
+            data-entry={row.id}
+            aria-label={'用量详情 · ' + row.name + ' ' + row.id}
+            disabled={disabled}
+            onClick={() => inspect(row.id)}
+          >
+            用量详情
+            <Icon name="chev" />
+          </button>
         </div>
         <div className="act">
           {audit ? (
@@ -206,7 +221,13 @@ export function LeaseList({
   verify,
   remove,
   audit,
+  expanded,
+  toggle,
+  inspect,
 }: {
+  expanded: Set<string>
+  toggle: (id: string) => void
+  inspect: (id: string) => void
   rows: Lease[]
   disabled: boolean
   verify: Verify
@@ -226,6 +247,9 @@ export function LeaseList({
       {rows.map((row, i) => (
         <LeaseRow
           key={row.id}
+          expanded={expanded.has(row.id)}
+          toggle={() => toggle(row.id)}
+          inspect={inspect}
           row={row}
           color={i % 5}
           audit={audit}

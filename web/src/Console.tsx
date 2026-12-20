@@ -1,3 +1,4 @@
+import { focusEntry, type Entry, type Source } from './useDetail'
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from 'react'
 import { Icon, Refresh } from './Icon'
 import { type Action, type Channel, channelTarget, describeError } from './admin'
@@ -19,19 +20,41 @@ export function Console({
   channels,
   checkHealth,
   showChannels,
+  openDetail,
+  restore,
 }: {
+  openDetail: (id: string, source: Source) => void
+  restore?: Entry
   showChannels: () => void
   token: string
   invalidate: () => void
   channels: boolean
   checkHealth: () => void
 }) {
-  const [audit, setAudit] = useState(false)
+  const origin = restore && 'history' in restore.source ? restore.source : undefined
+  const [audit, setAudit] = useState(origin?.history ?? false)
+  const [expanded, setExpanded] = useState(origin?.expanded ?? new Set<string>())
+  const [moved, setMoved] = useState(false)
+  const returning = useRef(restore)
+  function toggle(id: string) {
+    setExpanded((old) => {
+      const next = new Set(old)
+      if (!next.delete(id)) next.add(id)
+      return next
+    })
+  }
   const { data, loading, failed, writing, review, acknowledge, channelAction, refresh, mutate } = useAdmin(
     token,
     invalidate,
     channels || audit,
   )
+  useLayoutEffect(() => {
+    const entry = returning.current
+    if (!entry || !data || channels) return
+    returning.current = undefined
+    const found = focusEntry(entry, document.querySelector<HTMLElement>('.title .tabs [aria-pressed=true]'))
+    setMoved(!found && !audit && data.leases.some((l) => l.id === entry.id && l.status !== 'active'))
+  }, [data, audit, channels])
   const [modal, setModal] = useState<Modal>()
   const [error, setError] = useState('')
   const [message, setMessage] = useState('')
@@ -359,7 +382,23 @@ export function Console({
               当前没有启用的渠道模型。<button onClick={showChannels}>前往上游渠道</button>
             </div>
           )}
+          {moved && !audit && restore && (
+            <div className="notice" role="status">
+              该 Key 已移至历史
+              <button
+                onClick={() => {
+                  returning.current = { ...restore, scroll: 0 }
+                  setAudit(true)
+                }}
+              >
+                查看历史
+              </button>
+            </div>
+          )}
           <LeaseList
+            expanded={expanded}
+            toggle={toggle}
+            inspect={(id) => openDetail(id, { history: audit, expanded })}
             rows={audit ? history : active}
             audit={audit}
             disabled={disabled}

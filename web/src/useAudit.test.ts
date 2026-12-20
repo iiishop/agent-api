@@ -7,24 +7,50 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-const usage = { input_tokens: 11, output_tokens: 12, cache_read_tokens: 7, cache_write_tokens: 4, total_tokens: 34 }
+const usage = {
+  input_tokens: 11,
+  output_tokens: 12,
+  cache_read_tokens: 7,
+  cache_write_tokens: 4,
+  total_tokens: 34,
+}
 const overview = {
-  today: '2026-12-20', today_usage: usage, total: { ...usage, total_tokens: 46 },
-  days: [], models: [],
+  today: '2026-12-20',
+  today_usage: usage,
+  total: { ...usage, total_tokens: 46 },
+  days: [],
+  models: [],
 }
 function detail(id: string) {
-  return { ...overview, lease: { id, name: 'same', status: 'revoked', revoked_at: null, expires_at: 500 } }
+  return {
+    ...overview,
+    lease: {
+      id,
+      name: 'same',
+      issued_at: 10,
+      used_tokens: 46,
+      quota: 100,
+      status: 'revoked',
+      revoked_at: null,
+      expires_at: 500,
+    },
+  }
 }
 
 function start(id?: string) {
   const pending: ((response: Response) => void)[] = []
-  const fetch = vi.fn((_url: string, _options: RequestInit) =>
-    new Promise<Response>(resolve => pending.push(resolve)))
+  const fetch = vi.fn(
+    (_url: string, _options: RequestInit) => new Promise<Response>((resolve) => pending.push(resolve)),
+  )
   vi.stubGlobal('fetch', fetch)
   const invalidate = vi.fn()
-  const hook = renderHook(({ id, token }) => useAudit(token, invalidate, id),
-    { initialProps: { id, token: 'synthetic' } })
-  const reply = (i: number, response: Response) => act(async () => { pending[i](response) })
+  const hook = renderHook(({ id, token }) => useAudit(token, invalidate, id), {
+    initialProps: { id, token: 'synthetic' },
+  })
+  const reply = (i: number, response: Response) =>
+    act(async () => {
+      pending[i](response)
+    })
   return { ...hook, fetch, invalidate, reply }
 }
 

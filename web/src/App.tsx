@@ -1,8 +1,11 @@
 import { Icon, Title, Refresh } from './Icon'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Console } from './Console'
+import { Audit } from './Audit'
+import { useDetail } from './useDetail'
 
-const pages = ['API Key', '上游渠道', '模型查询'] as const
+const pages = ['API Key', 'Token 审计', '上游渠道', '模型查询'] as const
+const icons = { 'API Key': 'key', 上游渠道: 'pipe', 'Token 审计': 'pulse', 模型查询: 'box' } as const
 type Page = (typeof pages)[number]
 
 function request(path: string, signal: AbortSignal, token?: string) {
@@ -211,6 +214,11 @@ export function App() {
   const [token, authorize] = useState('')
   const [denied, setDenied] = useState(false)
   const [session, setSession] = useState(0)
+  const route = useDetail(session)
+  function navigate(next: Page) {
+    route.clear()
+    setPage(next)
+  }
   const lock = useCallback((expired = false) => {
     authorize('')
     setDenied(expired)
@@ -238,9 +246,9 @@ export function App() {
               <button
                 key={name}
                 aria-current={page === name ? 'page' : undefined}
-                onClick={() => setPage(name)}
+                onClick={() => navigate(name)}
               >
-                <Icon name={name === 'API Key' ? 'key' : name === '上游渠道' ? 'pipe' : 'box'} />
+                <Icon name={icons[name]} />
                 {name}
               </button>
             ))}
@@ -257,17 +265,33 @@ export function App() {
         </div>
       </header>
       <main className="wrap" id="main" key={session}>
-        <Title text={page} />
+        <Title text={route.detail && token ? '用量详情' : page} />
         {page === '模型查询' ? (
           <Models refresh={refresh} />
         ) : token ? (
-          <Console
-            token={token}
-            invalidate={invalidate}
-            channels={page === '上游渠道'}
-            checkHealth={refresh}
-            showChannels={() => setPage('上游渠道')}
-          />
+          route.detail || page === 'Token 审计' ? (
+            <Audit
+              key={route.detail ? 'detail' : 'overview'}
+              token={token}
+              invalidate={invalidate}
+              detail={route.detail}
+              restore={route.restore}
+              open={route.open}
+              back={route.back}
+              list={() => navigate('API Key')}
+              checkHealth={refresh}
+            />
+          ) : (
+            <Console
+              openDetail={route.open}
+              restore={route.restore}
+              token={token}
+              invalidate={invalidate}
+              channels={page === '上游渠道'}
+              checkHealth={refresh}
+              showChannels={() => navigate('上游渠道')}
+            />
+          )
         ) : (
           <>
             <div className="title bar">
